@@ -1,0 +1,157 @@
+-- +goose Up
+-- Conventions used by every table below:
+--   * id           application-generated UUID stored as VARCHAR(36)
+--   * created_at / updated_at   updated_at is refreshed by MySQL on every update
+--   * deleted_at   soft delete. Rows are never removed; reads filter "deleted_at IS NULL".
+--                  MySQL has no partial indexes, so uniqueness among live rows uses a virtual
+--                  "active_*" column that is NULL for deleted rows (NULLs never collide)
+--   * created_by / updated_by / deleted_by   the acting user, NULL for the system
+
+-- ---------------------------------------------------------------- access control
+CREATE TABLE permissions (
+    id          VARCHAR(36)  PRIMARY KEY,
+    code        VARCHAR(100) NOT NULL,
+    resource    VARCHAR(50)  NOT NULL,
+    action      VARCHAR(50)  NOT NULL,
+    description VARCHAR(255) NOT NULL DEFAULT '',
+    created_at  DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    updated_at  DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+    deleted_at  DATETIME(6)  NULL,
+    active_code VARCHAR(100) GENERATED ALWAYS AS (IF(deleted_at IS NULL, code, NULL)) VIRTUAL,
+    UNIQUE KEY ux_permissions_code_active (active_code)
+);
+
+CREATE TABLE roles (
+    id          VARCHAR(36)  PRIMARY KEY,
+    name        VARCHAR(100) NOT NULL,
+    description VARCHAR(255) NOT NULL DEFAULT '',
+    is_system   BOOLEAN      NOT NULL DEFAULT FALSE,
+    created_at  DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    updated_at  DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+    deleted_at  DATETIME(6)  NULL,
+    created_by  VARCHAR(36)  NULL,
+    updated_by  VARCHAR(36)  NULL,
+    deleted_by  VARCHAR(36)  NULL,
+    active_name VARCHAR(100) GENERATED ALWAYS AS (IF(deleted_at IS NULL, name, NULL)) VIRTUAL,
+    UNIQUE KEY ux_roles_name_active (active_name)
+);
+
+CREATE TABLE role_permissions (
+    role_id       VARCHAR(36) NOT NULL,
+    permission_id VARCHAR(36) NOT NULL,
+    created_at    DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    created_by    VARCHAR(36) NULL,
+    PRIMARY KEY (role_id, permission_id),
+    FOREIGN KEY (role_id) REFERENCES roles (id) ON DELETE CASCADE,
+    FOREIGN KEY (permission_id) REFERENCES permissions (id) ON DELETE CASCADE
+);
+
+-- ---------------------------------------------------------------- users
+CREATE TABLE users (
+    id                    VARCHAR(36)  PRIMARY KEY,
+    email                 VARCHAR(255) NOT NULL,
+    email_verified_at     DATETIME(6)  NULL,
+    name                  VARCHAR(255) NOT NULL,
+    password_hash         VARCHAR(255) NULL,          -- NULL for accounts that only use OAuth
+    status                VARCHAR(20)  NOT NULL DEFAULT 'active',
+    must_change_password  BOOLEAN      NOT NULL DEFAULT FALSE,
+    failed_login_attempts INT          NOT NULL DEFAULT 0,
+    locked_until          DATETIME(6)  NULL,
+    last_login_at         DATETIME(6)  NULL,
+    password_changed_at   DATETIME(6)  NULL,
+    created_at            DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    updated_at            DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+    deleted_at            DATETIME(6)  NULL,
+    created_by            VARCHAR(36)  NULL,
+    updated_by            VARCHAR(36)  NULL,
+    deleted_by            VARCHAR(36)  NULL,
+    active_email          VARCHAR(255) GENERATED ALWAYS AS (IF(deleted_at IS NULL, email, NULL)) VIRTUAL,
+    UNIQUE KEY ux_users_email_active (active_email),
+    KEY ix_users_status (status),
+    CONSTRAINT ck_users_status CHECK (status IN ('active', 'suspended', 'pending'))
+);
+
+CREATE TABLE user_roles (
+    user_id    VARCHAR(36) NOT NULL,
+    role_id    VARCHAR(36) NOT NULL,
+    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    created_by VARCHAR(36) NULL,
+    PRIMARY KEY (user_id, role_id),
+    KEY ix_user_roles_role (role_id),
+    FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE,
+    FOREIGN KEY (role_id) REFERENCES roles (id) ON DELETE CASCADE
+);
+
+-- ---------------------------------------------------------------- sessions
+CREATE TABLE refresh_tokens (
+    id         VARCHAR(36) PRIMARY KEY,
+    user_id    VARCHAR(36) NOT NULL,
+    token_hash VARCHAR(64) NOT NULL,   -- SHA-256 of the token; the token itself is never stored
+    expires_at DATETIME(6) NOT NULL,
+    revoked_at DATETIME(6) NULL,
+    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+    UNIQUE KEY ux_refresh_tokens_hash (token_hash),
+    KEY ix_refresh_tokens_user (user_id),
+    KEY ix_refresh_tokens_expires (expires_at),
+    FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+);
+
+-- ---------------------------------------------------------------- oauth
+CREATE TABLE oauth_providers (
+    id           VARCHAR(36)  PRIMARY KEY,
+    code         VARCHAR(50)  NOT NULL,
+    name         VARCHAR(100) NOT NULL,
+    auth_url     VARCHAR(500) NOT NULL,
+    token_url    VARCHAR(500) NOT NULL,
+    userinfo_url VARCHAR(500) NOT NULL,
+    scopes       VARCHAR(500) NOT NULL DEFAULT '',   -- space separated
+    enabled      BOOLEAN      NOT NULL DEFAULT TRUE,
+    created_at   DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    updated_at   DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+    deleted_at   DATETIME(6)  NULL,
+    active_code  VARCHAR(50)  GENERATED ALWAYS AS (IF(deleted_at IS NULL, code, NULL)) VIRTUAL,
+    UNIQUE KEY ux_oauth_providers_code_active (active_code)
+);
+
+CREATE TABLE user_identities (
+    id               VARCHAR(36)  PRIMARY KEY,
+    user_id          VARCHAR(36)  NOT NULL,
+    provider_id      VARCHAR(36)  NOT NULL,
+    provider_user_id VARCHAR(255) NOT NULL,
+    email            VARCHAR(255) NULL,
+    created_at       DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    updated_at       DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+    deleted_at       DATETIME(6)  NULL,
+    active_key       VARCHAR(300) GENERATED ALWAYS AS (IF(deleted_at IS NULL, CONCAT(provider_id, ':', provider_user_id), NULL)) VIRTUAL,
+    UNIQUE KEY ux_user_identities_provider_user_active (active_key),
+    KEY ix_user_identities_user (user_id),
+    FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE,
+    FOREIGN KEY (provider_id) REFERENCES oauth_providers (id)
+);
+
+-- ---------------------------------------------------------------- audit
+-- Append-only. No foreign keys on purpose: the log must outlive the rows it describes.
+CREATE TABLE audit_logs (
+    id          BIGINT       AUTO_INCREMENT PRIMARY KEY,
+    actor_id    VARCHAR(36)  NULL,
+    action      VARCHAR(100) NOT NULL,
+    entity_type VARCHAR(50)  NOT NULL,
+    entity_id   VARCHAR(36)  NULL,
+    metadata    JSON         NOT NULL,
+    created_at  DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    KEY ix_audit_logs_entity (entity_type, entity_id),
+    KEY ix_audit_logs_actor (actor_id),
+    KEY ix_audit_logs_created (created_at)
+);
+
+-- +goose Down
+DROP TABLE IF EXISTS audit_logs;
+DROP TABLE IF EXISTS user_identities;
+DROP TABLE IF EXISTS oauth_providers;
+DROP TABLE IF EXISTS refresh_tokens;
+DROP TABLE IF EXISTS user_roles;
+DROP TABLE IF EXISTS users;
+DROP TABLE IF EXISTS role_permissions;
+DROP TABLE IF EXISTS roles;
+DROP TABLE IF EXISTS permissions;

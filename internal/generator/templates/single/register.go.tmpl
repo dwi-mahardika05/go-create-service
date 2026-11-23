@@ -1,0 +1,106 @@
+package {{pkg .L.Router}}
+
+import (
+	"context"
+{{- if ne .Framework "fiber"}}
+	"errors"
+{{- end}}
+	"log"
+	"net/http"
+	"time"
+)
+
+// RegisterHandler mounts the health endpoints and every handler passed in.
+//
+//	GET /hc, /livez  liveness: the process is up
+//	GET /readyz      readiness: not shutting down and dependencies reachable (see ready)
+//
+// Adding a transport or a feature means implementing Handler and passing it here
+// from the server package; this file does not change.
+func RegisterHandler(r Router, ready func(context.Context) error, handlers ...Handler) {
+	live := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeStatus(w, http.StatusOK, "ok")
+	})
+	Mount(r, http.MethodGet, "/hc", live)
+	Mount(r, http.MethodGet, "/livez", live)
+	Mount(r, http.MethodGet, "/readyz", http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		ctx, cancel := context.WithTimeout(req.Context(), 2*time.Second)
+		defer cancel()
+		if ready != nil {
+			if err := ready(ctx); err != nil {
+				log.Printf("readiness check failed: %v", err)
+				writeStatus(w, http.StatusServiceUnavailable, "not ready")
+				return
+			}
+		}
+		writeStatus(w, http.StatusOK, "ready")
+	}))
+{{- if .REST}}
+	Mount(r, http.MethodGet, "/swagger.yaml", http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		http.ServeFile(w, req, "./swagger.yaml")
+	}))
+	Mount(r, http.MethodGet, "/swagger/*", http.StripPrefix("/swagger/", http.FileServer(http.Dir("./static/swagger-ui"))))
+{{- end}}
+
+	for _, h := range handlers {
+		h.InitializeRoute(r)
+	}
+}
+
+func writeStatus(w http.ResponseWriter, code int, status string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write([]byte(`{"status":"` + status + `"}`))
+}
+
+// Server wraps the HTTP server so the lifecycle manager can start and stop it.
+{{- if eq .Framework "fiber"}}
+type Server struct {
+	app  Router
+	addr string
+}
+
+func NewServer(r Router, addr string) *Server { return &Server{app: r, addr: addr} }
+
+// Serve blocks until the server stops and returns nil after a graceful shutdown.
+func (s *Server) Serve() error {
+	log.Printf("http server listening on %s", s.addr)
+	return s.app.Listen(s.addr)
+}
+
+func (s *Server) Shutdown(ctx context.Context) error { return s.app.ShutdownWithContext(ctx) }
+{{- else}}
+type Server struct{ srv *http.Server }
+
+func NewServer(r Router, addr string) *Server {
+	var h http.Handler = r
+{{- if eq .Framework "stdlib"}}
+	h = recoverer(h)
+{{- end}}
+	return &Server{srv: &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}}
+}
+
+// Serve blocks until the server stops and returns nil after a graceful shutdown.
+func (s *Server) Serve() error {
+	log.Printf("http server listening on %s", s.srv.Addr)
+	if err := s.srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
+// Shutdown waits for in-flight requests, then force-closes when ctx expires.
+// Hijacked connections (WebSocket) are not tracked by net/http and are closed with the process.
+func (s *Server) Shutdown(ctx context.Context) error {
+	err := s.srv.Shutdown(ctx)
+	if err != nil {
+		_ = s.srv.Close()
+	}
+	return err
+}
+{{- end}}

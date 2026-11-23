@@ -1,0 +1,42 @@
+package {{pkg .L.Rest}}
+
+import (
+	"context"
+	"errors"
+	"net/http"
+
+	"github.com/labstack/echo/v4"
+
+	consts "{{imp .L.Constants}}"
+	domain "{{imp .L.Domain}}"
+	dto "{{imp .L.Dto}}"
+	httpx "{{imp .L.Router}}"
+)
+
+// Greeter is the use case this handler depends on (defined here, implemented in core).
+type Greeter interface {
+	Greet(ctx context.Context, name string) (domain.Greeting, error)
+}
+
+type Handler struct{ greeter Greeter }
+
+func New(g Greeter) *Handler { return &Handler{greeter: g} }
+
+func (h *Handler) InitializeRoute(e httpx.Router) {
+	e.GET("/api/v1/hello", h.hello)
+}
+
+func (h *Handler) hello(c echo.Context) error {
+	g, err := h.greeter.Greet(c.Request().Context(), c.QueryParam("name"))
+	if err != nil {
+		return jsonErr(c, http.StatusInternalServerError, err)
+	}
+	return c.JSON(http.StatusOK, dto.Response{Code: http.StatusOK, Message: "ok", Data: g})
+}
+
+func jsonErr(c echo.Context, code int, err error) error {
+	if errors.Is(err, consts.ErrNoData) {
+		code = http.StatusNotFound
+	}
+	return c.JSON(code, dto.Response{Code: code, Message: err.Error()})
+}

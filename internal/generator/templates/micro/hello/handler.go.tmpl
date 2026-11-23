@@ -1,0 +1,24 @@
+package handler
+
+import (
+	"context"
+
+	"google.golang.org/grpc"
+
+	hellov1 "{{.ModulePath}}/hello_svc/api/hello/v1"
+	"{{.ModulePath}}/hello_svc/core"
+)
+
+// Hello is the gRPC adapter for the Greeter use case.
+type Hello struct {
+	hellov1.UnimplementedHelloServiceServer
+	greeter *core.Greeter
+}
+
+func NewHello(g *core.Greeter) *Hello { return &Hello{greeter: g} }
+
+func (h *Hello) Register(s *grpc.Server) { hellov1.RegisterHelloServiceServer(s, h) }
+
+func (h *Hello) SayHello(_ context.Context, req *hellov1.SayHelloRequest) (*hellov1.SayHelloResponse, error) {
+	return &hellov1.SayHelloResponse{Message: h.greeter.Greet(req.GetName())}, nil
+}

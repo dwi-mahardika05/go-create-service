@@ -1,0 +1,112 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
+
+	hellov1 "{{.ModulePath}}/hello_svc/api/hello/v1"
+	userv1 "{{.ModulePath}}/user_svc/api/user/v1"
+
+	"{{.ModulePath}}/gateway/breaker"
+)
+
+// Clients holds one gRPC client per backend service. Each connection has its own circuit
+// breaker: when a backend keeps failing, calls are rejected immediately with Unavailable
+// instead of piling up, and the breaker probes the backend again after a cool-down.
+type Clients struct {
+	Hello  hellov1.HelloServiceClient
+	User   userv1.UserServiceClient
+	conns  []*grpc.ClientConn
+	health map[string]healthpb.HealthClient
+}
+
+// Dial creates the clients. Plaintext gRPC is fine on a private network;
+// use TLS/mTLS credentials when traffic crosses untrusted links.
+func Dial(helloAddr, userAddr string) (*Clients, error) {
+	c := &Clients{health: map[string]healthpb.HealthClient{}}
+
+	hello, err := c.dial("hello_svc", helloAddr)
+	if err != nil {
+		return nil, err
+	}
+	c.Hello = hellov1.NewHelloServiceClient(hello)
+
+	user, err := c.dial("user_svc", userAddr)
+	if err != nil {
+		c.Close()
+		return nil, err
+	}
+	c.User = userv1.NewUserServiceClient(user)
+	return c, nil
+}
+
+func (c *Clients) dial(name, addr string) (*grpc.ClientConn, error) {
+	br := breaker.New(breaker.Config{
+		Name:             name,
+		FailureThreshold: 5,
+		OpenTimeout:      30 * time.Second,
+		IsFailure:        isInfrastructureFailure,
+		OnStateChange: func(name string, from, to breaker.State) {
+			log.Printf("circuit breaker %s: %s -> %s", name, from, to)
+		},
+	})
+	conn, err := grpc.NewClient(addr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithChainUnaryInterceptor(breakerInterceptor(br)),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("dial %s: %w", name, err)
+	}
+	c.conns = append(c.conns, conn)
+	c.health[name] = healthpb.NewHealthClient(conn)
+	return conn, nil
+}
+
+// isInfrastructureFailure separates "the service is unhealthy" from normal business answers.
+// NotFound, InvalidArgument, Unauthenticated and the like must not trip the breaker.
+func isInfrastructureFailure(err error) bool {
+	switch status.Code(err) {
+	case codes.Unavailable, codes.DeadlineExceeded, codes.Internal, codes.Unknown, codes.ResourceExhausted:
+		return true
+	}
+	return false
+}
+
+func breakerInterceptor(br *breaker.Breaker) grpc.UnaryClientInterceptor {
+	return func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		err := br.Execute(func() error { return invoker(ctx, method, req, reply, cc, opts...) })
+		if errors.Is(err, breaker.ErrOpen) {
+			return status.Error(codes.Unavailable, "service temporarily unavailable")
+		}
+		return err
+	}
+}
+
+// Check asks every backend's standard gRPC health service. Use it for readiness.
+func (c *Clients) Check(ctx context.Context) error {
+	for name, hc := range c.health {
+		res, err := hc.Check(ctx, &healthpb.HealthCheckRequest{})
+		if err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+		if res.GetStatus() != healthpb.HealthCheckResponse_SERVING {
+			return fmt.Errorf("%s: %s", name, res.GetStatus())
+		}
+	}
+	return nil
+}
+
+func (c *Clients) Close() {
+	for _, cc := range c.conns {
+		_ = cc.Close()
+	}
+}

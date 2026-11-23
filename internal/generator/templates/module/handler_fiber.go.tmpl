@@ -1,0 +1,120 @@
+{{- $router := "Router"}}{{if not .L.Embedded}}{{$router = "httpx.Router"}}{{end -}}
+package {{pkg .L.Handler}}
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/gofiber/fiber/v2"
+
+	consts "{{imp .L.Constants}}"
+	domain "{{imp .L.Domain}}"
+	dto "{{imp .L.Dto}}"
+{{- if not .L.Embedded}}
+	httpx "{{imp .L.Router}}"
+{{- end}}
+)
+
+// {{.Camel}}Service is the use case this handler depends on (defined here, implemented in core).
+type {{.Camel}}Service interface {
+	Create(ctx context.Context, name string) (domain.{{.Camel}}, error)
+	Get(ctx context.Context, id string) (domain.{{.Camel}}, error)
+	List(ctx context.Context, limit, offset int) ([]domain.{{.Camel}}, error)
+	Update(ctx context.Context, id, name string) (domain.{{.Camel}}, error)
+	Delete(ctx context.Context, id string) error
+}
+
+type {{.Camel}}Handler struct{ svc {{.Camel}}Service }
+
+func New{{.Camel}}Handler(s {{.Camel}}Service) *{{.Camel}}Handler { return &{{.Camel}}Handler{svc: s} }
+
+// {{.Lower}}Input is the JSON body of create and update.
+type {{.Lower}}Input struct {
+	Name string `json:"name"`
+}
+
+func (h *{{.Camel}}Handler) InitializeRoute(r {{$router}}) {
+	r.Get("/api/v1/{{.Route}}", h.list)
+	r.Post("/api/v1/{{.Route}}", h.create)
+	r.Get("/api/v1/{{.Route}}/:id", h.get)
+	r.Put("/api/v1/{{.Route}}/:id", h.update)
+	r.Delete("/api/v1/{{.Route}}/:id", h.delete)
+}
+
+func (h *{{.Camel}}Handler) list(c *fiber.Ctx) error {
+	limit, _ := strconv.Atoi(c.Query("limit"))
+	offset, _ := strconv.Atoi(c.Query("offset"))
+	items, err := h.svc.List(c.UserContext(), limit, offset)
+	if err != nil {
+		return h.fail(c, http.StatusInternalServerError, err)
+	}
+	return c.Status(http.StatusOK).JSON(dto.Response{Code: http.StatusOK, Message: "ok", Data: items})
+}
+
+func (h *{{.Camel}}Handler) create(c *fiber.Ctx) error {
+	in, err := h.decode(c)
+	if err != nil {
+		return h.fail(c, http.StatusBadRequest, err)
+	}
+	v, err := h.svc.Create(c.UserContext(), in.Name)
+	if err != nil {
+		return h.fail(c, http.StatusInternalServerError, err)
+	}
+	return c.Status(http.StatusCreated).JSON(dto.Response{Code: http.StatusCreated, Message: "created", Data: v})
+}
+
+func (h *{{.Camel}}Handler) get(c *fiber.Ctx) error {
+	v, err := h.svc.Get(c.UserContext(), c.Params("id"))
+	if err != nil {
+		return h.fail(c, http.StatusInternalServerError, err)
+	}
+	return c.Status(http.StatusOK).JSON(dto.Response{Code: http.StatusOK, Message: "ok", Data: v})
+}
+
+func (h *{{.Camel}}Handler) update(c *fiber.Ctx) error {
+	in, err := h.decode(c)
+	if err != nil {
+		return h.fail(c, http.StatusBadRequest, err)
+	}
+	v, err := h.svc.Update(c.UserContext(), c.Params("id"), in.Name)
+	if err != nil {
+		return h.fail(c, http.StatusInternalServerError, err)
+	}
+	return c.Status(http.StatusOK).JSON(dto.Response{Code: http.StatusOK, Message: "updated", Data: v})
+}
+
+func (h *{{.Camel}}Handler) delete(c *fiber.Ctx) error {
+	if err := h.svc.Delete(c.UserContext(), c.Params("id")); err != nil {
+		return h.fail(c, http.StatusInternalServerError, err)
+	}
+	return c.Status(http.StatusOK).JSON(dto.Response{Code: http.StatusOK, Message: "deleted"})
+}
+
+// decode reads and validates the JSON body.
+func (h *{{.Camel}}Handler) decode(c *fiber.Ctx) ({{.Lower}}Input, error) {
+	var in {{.Lower}}Input
+	if err := c.BodyParser(&in); err != nil {
+		return in, errors.New("invalid JSON body")
+	}
+	if strings.TrimSpace(in.Name) == "" {
+		return in, errors.New("name is required")
+	}
+	return in, nil
+}
+
+// fail maps consts.ErrNoData to 404 and hides the details of server errors from the client.
+func (h *{{.Camel}}Handler) fail(c *fiber.Ctx, code int, err error) error {
+	if errors.Is(err, consts.ErrNoData) {
+		code = http.StatusNotFound
+	}
+	msg := err.Error()
+	if code >= http.StatusInternalServerError {
+		log.Printf("{{.Name}}: %v", err)
+		msg = "internal server error"
+	}
+	return c.Status(code).JSON(dto.Response{Code: code, Message: msg})
+}

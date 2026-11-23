@@ -1,0 +1,14 @@
+package {{pkg .L.Repo}}
+
+import "database/sql"
+
+// Repository holds the database handles. Read with reader, write with writer.
+// Generated modules (go-create-service -m <name>) bring their own repository file; use this type
+// for anything shared, such as queries on the built-in tables from the init migration.
+// Remember soft delete: filter "deleted_at IS NULL" in reads and set deleted_at instead of DELETE.
+type Repository struct {
+	reader *sql.DB
+	writer *sql.DB
+}
+
+func New(reader, writer *sql.DB) *Repository { return &Repository{reader: reader, writer: writer} }

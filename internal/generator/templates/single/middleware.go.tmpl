@@ -1,0 +1,17 @@
+package {{pkg .L.Middleware}}
+
+import (
+	"log"
+	"net/http"
+	"time"
+)
+
+// RequestLogger is a plain net/http middleware. With chi or stdlib use it
+// directly; with gin/echo/fiber wrap it or use the framework's own middleware.
+func RequestLogger(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		next.ServeHTTP(w, r)
+		log.Printf("%s %s %s", r.Method, r.URL.Path, time.Since(start))
+	})
+}

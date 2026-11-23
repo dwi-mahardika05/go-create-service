@@ -1,0 +1,73 @@
+package handler
+
+import (
+	"context"
+	"strings"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+
+	userv1 "{{.ModulePath}}/user_svc/api/user/v1"
+	"{{.ModulePath}}/user_svc/core"
+	"{{.ModulePath}}/user_svc/domain"
+)
+
+type principalKey struct{}
+
+func principalFrom(ctx context.Context) (domain.Principal, error) {
+	p, ok := ctx.Value(principalKey{}).(domain.Principal)
+	if !ok {
+		return domain.Principal{}, domain.ErrUnauthenticated
+	}
+	return p, nil
+}
+
+// publicMethods can be called without an access token.
+var publicMethods = map[string]bool{
+	userv1.UserService_Register_FullMethodName:      true,
+	userv1.UserService_Login_FullMethodName:         true,
+	userv1.UserService_RefreshToken_FullMethodName:  true,
+	userv1.UserService_Logout_FullMethodName:        true,
+	userv1.UserService_ValidateToken_FullMethodName: true,
+	userv1.UserService_OAuthStart_FullMethodName:    true,
+	userv1.UserService_OAuthCallback_FullMethodName: true,
+}
+
+// allowedWhenPasswordExpired is all an account may do while must_change_password is set
+// (for example the seeded admin before its first password change).
+var allowedWhenPasswordExpired = map[string]bool{
+	userv1.UserService_ChangePassword_FullMethodName: true,
+	userv1.UserService_GetUser_FullMethodName:        true,
+}
+
+// AuthInterceptor makes user_svc enforce authentication itself instead of trusting the
+// caller. Every non-public RPC needs "authorization: Bearer <token>" in the metadata; the
+// token is verified here and the resulting principal is placed in the context.
+func AuthInterceptor(svc *core.Service) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+		if publicMethods[info.FullMethod] {
+			return next(ctx, req)
+		}
+		md, _ := metadata.FromIncomingContext(ctx)
+		var token string
+		for _, v := range md.Get("authorization") {
+			if t, ok := strings.CutPrefix(v, "Bearer "); ok {
+				token = t
+				break
+			}
+		}
+		if token == "" {
+			return nil, status.Error(codes.Unauthenticated, "missing bearer token")
+		}
+		p, err := svc.Authenticate(ctx, token)
+		if err != nil {
+			return nil, toStatus(err)
+		}
+		if p.MustChangePassword && !allowedWhenPasswordExpired[info.FullMethod] {
+			return nil, status.Error(codes.PermissionDenied, "password change required")
+		}
+		return next(context.WithValue(ctx, principalKey{}, p), req)
+	}
+}

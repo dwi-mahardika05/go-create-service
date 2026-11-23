@@ -1,0 +1,44 @@
+package config
+
+import (
+	"fmt"
+	"os"
+	"time"
+
+	"github.com/joho/godotenv"
+)
+
+type Config struct {
+	GRPCPort        string
+	ShutdownTimeout time.Duration
+	ShutdownDrain   time.Duration
+}
+
+func Load() (*Config, error) {
+	_ = godotenv.Load()
+	timeout, err := duration("SHUTDOWN_TIMEOUT", 15*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	drain, err := duration("SHUTDOWN_DRAIN", 0)
+	if err != nil {
+		return nil, err
+	}
+	port := os.Getenv("HELLO_GRPC_PORT")
+	if port == "" {
+		port = "9001"
+	}
+	return &Config{GRPCPort: port, ShutdownTimeout: timeout, ShutdownDrain: drain}, nil
+}
+
+func duration(key string, def time.Duration) (time.Duration, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return def, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("%s must be a duration such as 15s or 1m", key)
+	}
+	return d, nil
+}

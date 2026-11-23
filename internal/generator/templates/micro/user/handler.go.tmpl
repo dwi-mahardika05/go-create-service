@@ -1,0 +1,244 @@
+package handler
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	userv1 "{{.ModulePath}}/user_svc/api/user/v1"
+	"{{.ModulePath}}/user_svc/core"
+	"{{.ModulePath}}/user_svc/domain"
+)
+
+// User is the gRPC adapter for the user service. It only translates between
+// protobuf and the core use cases; all rules live in core.
+type User struct {
+	userv1.UnimplementedUserServiceServer
+	svc *core.Service
+}
+
+func NewUser(s *core.Service) *User { return &User{svc: s} }
+
+// Attach registers the service on a gRPC server.
+func (h *User) Attach(s *grpc.Server) { userv1.RegisterUserServiceServer(s, h) }
+
+// ---- public RPCs (see publicMethods in interceptor.go)
+
+func (h *User) Register(ctx context.Context, req *userv1.RegisterRequest) (*userv1.User, error) {
+	u, err := h.svc.Register(ctx, req.GetName(), req.GetEmail(), req.GetPassword())
+	if err != nil {
+		return nil, toStatus(err)
+	}
+	return toUser(u), nil
+}
+
+func (h *User) Login(ctx context.Context, req *userv1.LoginRequest) (*userv1.TokenPair, error) {
+	t, err := h.svc.Login(ctx, req.GetEmail(), req.GetPassword())
+	if err != nil {
+		return nil, toStatus(err)
+	}
+	return toTokens(t), nil
+}
+
+func (h *User) RefreshToken(ctx context.Context, req *userv1.RefreshTokenRequest) (*userv1.TokenPair, error) {
+	t, err := h.svc.Refresh(ctx, req.GetRefreshToken())
+	if err != nil {
+		return nil, toStatus(err)
+	}
+	return toTokens(t), nil
+}
+
+func (h *User) Logout(ctx context.Context, req *userv1.LogoutRequest) (*userv1.LogoutResponse, error) {
+	if err := h.svc.Logout(ctx, req.GetRefreshToken()); err != nil {
+		return nil, toStatus(err)
+	}
+	return &userv1.LogoutResponse{}, nil
+}
+
+func (h *User) ValidateToken(ctx context.Context, req *userv1.ValidateTokenRequest) (*userv1.Principal, error) {
+	p, err := h.svc.Authenticate(ctx, req.GetAccessToken())
+	if err != nil {
+		return nil, toStatus(err)
+	}
+	return &userv1.Principal{
+		UserId: p.UserID, Email: p.Email, Roles: p.Roles, Permissions: p.Permissions, MustChangePassword: p.MustChangePassword,
+	}, nil
+}
+
+func (h *User) OAuthStart(ctx context.Context, req *userv1.OAuthStartRequest) (*userv1.OAuthStartResponse, error) {
+	authURL, state, err := h.svc.OAuthStart(ctx, req.GetProvider())
+	if err != nil {
+		return nil, toStatus(err)
+	}
+	return &userv1.OAuthStartResponse{AuthorizationUrl: authURL, State: state}, nil
+}
+
+func (h *User) OAuthCallback(ctx context.Context, req *userv1.OAuthCallbackRequest) (*userv1.TokenPair, error) {
+	t, err := h.svc.OAuthCallback(ctx, req.GetProvider(), req.GetCode(), req.GetState())
+	if err != nil {
+		return nil, toStatus(err)
+	}
+	return toTokens(t), nil
+}
+
+// ---- authenticated RPCs
+
+func (h *User) ChangePassword(ctx context.Context, req *userv1.ChangePasswordRequest) (*userv1.TokenPair, error) {
+	p, err := principalFrom(ctx)
+	if err != nil {
+		return nil, toStatus(err)
+	}
+	t, err := h.svc.ChangePassword(ctx, p, req.GetCurrentPassword(), req.GetNewPassword())
+	if err != nil {
+		return nil, toStatus(err)
+	}
+	return toTokens(t), nil
+}
+
+func (h *User) GetUser(ctx context.Context, req *userv1.GetUserRequest) (*userv1.User, error) {
+	p, err := principalFrom(ctx)
+	if err != nil {
+		return nil, toStatus(err)
+	}
+	u, err := h.svc.GetUser(ctx, p, req.GetId())
+	if err != nil {
+		return nil, toStatus(err)
+	}
+	return toUser(u), nil
+}
+
+func (h *User) ListUsers(ctx context.Context, req *userv1.ListUsersRequest) (*userv1.ListUsersResponse, error) {
+	p, err := principalFrom(ctx)
+	if err != nil {
+		return nil, toStatus(err)
+	}
+	users, err := h.svc.ListUsers(ctx, p, int(req.GetLimit()), int(req.GetOffset()))
+	if err != nil {
+		return nil, toStatus(err)
+	}
+	res := &userv1.ListUsersResponse{}
+	for _, u := range users {
+		res.Users = append(res.Users, toUser(u))
+	}
+	return res, nil
+}
+
+func (h *User) DeleteUser(ctx context.Context, req *userv1.DeleteUserRequest) (*userv1.DeleteUserResponse, error) {
+	p, err := principalFrom(ctx)
+	if err != nil {
+		return nil, toStatus(err)
+	}
+	if err := h.svc.DeleteUser(ctx, p, req.GetId()); err != nil {
+		return nil, toStatus(err)
+	}
+	return &userv1.DeleteUserResponse{}, nil
+}
+
+func (h *User) CreateRole(ctx context.Context, req *userv1.CreateRoleRequest) (*userv1.Role, error) {
+	p, err := principalFrom(ctx)
+	if err != nil {
+		return nil, toStatus(err)
+	}
+	r, err := h.svc.CreateRole(ctx, p, req.GetName(), req.GetDescription(), req.GetPermissions())
+	if err != nil {
+		return nil, toStatus(err)
+	}
+	return toRole(r), nil
+}
+
+func (h *User) ListRoles(ctx context.Context, _ *userv1.ListRolesRequest) (*userv1.ListRolesResponse, error) {
+	p, err := principalFrom(ctx)
+	if err != nil {
+		return nil, toStatus(err)
+	}
+	roles, err := h.svc.ListRoles(ctx, p)
+	if err != nil {
+		return nil, toStatus(err)
+	}
+	res := &userv1.ListRolesResponse{}
+	for _, r := range roles {
+		res.Roles = append(res.Roles, toRole(r))
+	}
+	return res, nil
+}
+
+func (h *User) AssignRole(ctx context.Context, req *userv1.RoleAssignmentRequest) (*userv1.RoleAssignmentResponse, error) {
+	p, err := principalFrom(ctx)
+	if err != nil {
+		return nil, toStatus(err)
+	}
+	if err := h.svc.AssignRole(ctx, p, req.GetUserId(), req.GetRole()); err != nil {
+		return nil, toStatus(err)
+	}
+	return &userv1.RoleAssignmentResponse{}, nil
+}
+
+func (h *User) RevokeRole(ctx context.Context, req *userv1.RoleAssignmentRequest) (*userv1.RoleAssignmentResponse, error) {
+	p, err := principalFrom(ctx)
+	if err != nil {
+		return nil, toStatus(err)
+	}
+	if err := h.svc.RevokeRole(ctx, p, req.GetUserId(), req.GetRole()); err != nil {
+		return nil, toStatus(err)
+	}
+	return &userv1.RoleAssignmentResponse{}, nil
+}
+
+func ts(t *time.Time) string {
+	if t == nil {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+func toUser(u domain.User) *userv1.User {
+	return &userv1.User{
+		Id:            u.ID,
+		Name:          u.Name,
+		Email:         u.Email,
+		Status:        u.Status,
+		Roles:         u.Roles,
+		EmailVerified: u.EmailVerifiedAt != nil,
+		CreatedAt:     u.CreatedAt.UTC().Format(time.RFC3339),
+		UpdatedAt:     u.UpdatedAt.UTC().Format(time.RFC3339),
+		LastLoginAt:   ts(u.LastLoginAt),
+	}
+}
+
+func toRole(r domain.Role) *userv1.Role {
+	return &userv1.Role{Id: r.ID, Name: r.Name, Description: r.Description, Permissions: r.Permissions, IsSystem: r.IsSystem}
+}
+
+func toTokens(t core.Tokens) *userv1.TokenPair {
+	return &userv1.TokenPair{
+		AccessToken:        t.AccessToken,
+		RefreshToken:       t.RefreshToken,
+		ExpiresIn:          t.ExpiresIn,
+		TokenType:          "Bearer",
+		MustChangePassword: t.MustChangePassword,
+	}
+}
+
+// toStatus maps domain errors to gRPC codes. Unknown errors are hidden from the caller.
+func toStatus(err error) error {
+	switch {
+	case errors.Is(err, domain.ErrNotFound):
+		return status.Error(codes.NotFound, err.Error())
+	case errors.Is(err, domain.ErrInvalid):
+		return status.Error(codes.InvalidArgument, err.Error())
+	case errors.Is(err, domain.ErrEmailTaken), errors.Is(err, domain.ErrRoleExists):
+		return status.Error(codes.AlreadyExists, err.Error())
+	case errors.Is(err, domain.ErrInvalidCredentials), errors.Is(err, domain.ErrUnauthenticated):
+		return status.Error(codes.Unauthenticated, err.Error())
+	case errors.Is(err, domain.ErrForbidden):
+		return status.Error(codes.PermissionDenied, err.Error())
+	case errors.Is(err, domain.ErrUnavailable):
+		return status.Error(codes.Unavailable, err.Error())
+	default:
+		return status.Error(codes.Internal, "internal error")
+	}
+}

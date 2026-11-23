@@ -1,0 +1,13 @@
+module {{.ModulePath}}/gateway
+
+go {{.GoVersion}}
+
+require (
+	{{.ModulePath}}/hello_svc/api v0.0.0
+	{{.ModulePath}}/user_svc/api v0.0.0
+)
+
+replace (
+	{{.ModulePath}}/hello_svc/api => ../hello_svc/api
+	{{.ModulePath}}/user_svc/api => ../user_svc/api
+)

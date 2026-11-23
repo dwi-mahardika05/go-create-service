@@ -1,0 +1,72 @@
+package server
+
+import (
+	"context"
+	"log"
+	"time"
+
+	"google.golang.org/grpc"
+
+	"{{.ModulePath}}/user_svc/breaker"
+	"{{.ModulePath}}/user_svc/config"
+	"{{.ModulePath}}/user_svc/core"
+	"{{.ModulePath}}/user_svc/db"
+	"{{.ModulePath}}/user_svc/handler"
+	"{{.ModulePath}}/user_svc/lifecycle"
+	"{{.ModulePath}}/user_svc/repository"
+)
+
+// Run starts user_svc under the lifecycle manager: the database opens first, then the gRPC
+// server starts. On SIGTERM/SIGINT the health service goes NOT_SERVING, in-flight calls finish,
+// and the database closes last.
+func Run(ctx context.Context, c *config.Config) error {
+	opts := lifecycle.Options{ShutdownTimeout: c.ShutdownTimeout, DrainDelay: c.ShutdownDrain}
+	return lifecycle.Run(ctx, opts, func(m *lifecycle.Manager) error {
+{{- if eq .DB "mongodb"}}
+		rw, err := db.NewReaderWriter(ctx, c.DatabaseURL, c.DatabaseName)
+		if err != nil {
+			return err
+		}
+		m.OnClose("database", rw.Close)
+		store := repository.NewMongo(rw.Reader, rw.Writer)
+{{- else}}
+		rw, err := db.NewReaderWriter(ctx, c.DatabaseURL, c.DatabaseReadURL)
+		if err != nil {
+			return err
+		}
+		m.OnClose("database", rw.Close)
+		store := repository.NewSQL(rw.Reader, rw.Writer, "{{.DB}}")
+{{- end}}
+
+		// Calls to OAuth providers go through a circuit breaker.
+		oauthBreaker := breaker.New(breaker.Config{
+			Name:             "oauth",
+			FailureThreshold: 5,
+			OpenTimeout:      30 * time.Second,
+			OnStateChange: func(name string, from, to breaker.State) {
+				log.Printf("circuit breaker %s: %s -> %s", name, from, to)
+			},
+		})
+
+		oauth := map[string]core.OAuthClient{}
+		for code, cl := range c.OAuth {
+			oauth[code] = core.OAuthClient{ClientID: cl.ClientID, ClientSecret: cl.ClientSecret}
+		}
+		svc := core.NewService(store, core.Config{
+			JWTSecret:     []byte(c.JWTSecret),
+			Issuer:        c.Issuer,
+			AccessTTL:     c.AccessTTL,
+			RefreshTTL:    c.RefreshTTL,
+			PublicBaseURL: c.PublicBaseURL,
+			OAuth:         oauth,
+			HTTPClient:    core.NewBreakerClient(oauthBreaker, 10*time.Second),
+		})
+
+		g := NewGRPCServer(":"+c.GRPCPort, grpc.ChainUnaryInterceptor(handler.AuthInterceptor(svc)))
+		handler.NewUser(svc).Attach(g.Server())
+
+		m.BeforeStop(func() { g.SetServing(false) })
+		m.Server("grpc", g.Serve, g.Shutdown)
+		return nil
+	})
+}

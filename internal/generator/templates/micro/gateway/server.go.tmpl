@@ -1,0 +1,60 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"time"
+
+	"{{.ModulePath}}/gateway/credential"
+	"{{.ModulePath}}/gateway/handler"
+	"{{.ModulePath}}/gateway/lifecycle"
+	"{{.ModulePath}}/gateway/service"
+)
+
+// Run starts the gateway under the lifecycle manager: backend connections open first, then the
+// HTTP server starts. On SIGTERM/SIGINT /readyz starts failing (so load balancers stop sending
+// traffic), the optional drain delay passes, in-flight requests finish, and connections close last.
+func Run(ctx context.Context, c *credential.Config) error {
+	opts := lifecycle.Options{ShutdownTimeout: c.ShutdownTimeout, DrainDelay: c.ShutdownDrain}
+	return lifecycle.Run(ctx, opts, func(m *lifecycle.Manager) error {
+		clients, err := service.Dial(c.HelloAddr, c.UserAddr)
+		if err != nil {
+			return err
+		}
+		m.OnClose("grpc clients", func(context.Context) error { clients.Close(); return nil })
+
+		// Readiness: not shutting down, and every backend reports SERVING.
+		ready := func(ctx context.Context) error {
+			if !m.Ready() {
+				return errors.New("shutting down")
+			}
+			return clients.Check(ctx)
+		}
+
+		srv := &http.Server{
+			Addr:              ":" + c.HTTPPort,
+			Handler:           handler.New(clients, ready),
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       120 * time.Second,
+		}
+		m.Server("http",
+			func() error {
+				log.Printf("gateway listening on %s", srv.Addr)
+				if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+					return err
+				}
+				return nil
+			},
+			func(ctx context.Context) error {
+				err := srv.Shutdown(ctx)
+				if err != nil {
+					_ = srv.Close()
+				}
+				return err
+			},
+		)
+		return nil
+	})
+}

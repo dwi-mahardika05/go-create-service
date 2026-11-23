@@ -1,0 +1,83 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+
+{{- if eq .DB "postgres"}}
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+{{- else}}
+
+	_ "github.com/go-sql-driver/mysql"
+{{- end}}
+)
+
+// ReaderWriter holds the connection pools of the primary (Writer) and, when configured,
+// a read replica (Reader). Without a replica both fields point to the same pool, so code
+// can always read from Reader and write to Writer.
+//
+// Replicas lag slightly behind the primary. Read from Writer when you need to see
+// something you just wrote (for example right after a login or a password change).
+type ReaderWriter struct {
+	Reader *sql.DB
+	Writer *sql.DB
+}
+
+// NewReaderWriter opens the primary at writerURL and, when readerURL is not empty, the replica.
+func NewReaderWriter(ctx context.Context, writerURL, readerURL string) (*ReaderWriter, error) {
+	w, err := open(ctx, writerURL)
+	if err != nil {
+		return nil, err
+	}
+	rw := &ReaderWriter{Writer: w, Reader: w}
+	if readerURL != "" && readerURL != writerURL {
+		r, err := open(ctx, readerURL)
+		if err != nil {
+			_ = w.Close()
+			return nil, err
+		}
+		rw.Reader = r
+	}
+	return rw, nil
+}
+
+// Ping checks every pool. Use it for readiness checks.
+func (rw *ReaderWriter) Ping(ctx context.Context) error {
+	if err := rw.Writer.PingContext(ctx); err != nil {
+		return err
+	}
+	if rw.Reader != rw.Writer {
+		return rw.Reader.PingContext(ctx)
+	}
+	return nil
+}
+
+// Close closes every pool. The context is accepted so it fits lifecycle cleanup hooks.
+func (rw *ReaderWriter) Close(context.Context) error {
+	err := rw.Writer.Close()
+	if rw.Reader != rw.Writer {
+		err = errors.Join(err, rw.Reader.Close())
+	}
+	return err
+}
+
+func open(ctx context.Context, url string) (*sql.DB, error) {
+	conn, err := sql.Open("{{if eq .DB "postgres"}}pgx{{else}}mysql{{end}}", url)
+	if err != nil {
+		return nil, err
+	}
+	conn.SetMaxOpenConns(20)
+	conn.SetMaxIdleConns(5)
+	conn.SetConnMaxLifetime(30 * time.Minute)
+
+	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := conn.PingContext(pingCtx); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}

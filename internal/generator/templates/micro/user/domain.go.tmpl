@@ -1,0 +1,123 @@
+package domain
+
+import (
+	"errors"
+	"time"
+)
+
+// Built-in roles, created by the seed migration.
+const (
+	RoleAdmin = "admin"
+	RoleUser  = "user"
+)
+
+const (
+	StatusActive    = "active"
+	StatusSuspended = "suspended"
+	StatusPending   = "pending"
+)
+
+// Permissions. They are seeded into the permissions table by the seed migration and must
+// stay in sync with it and with gateway/security/auth.go.
+const (
+	PermUserList   = "user:list"   // list all users
+	PermUserRead   = "user:read"   // read any user (everyone can read themselves)
+	PermUserDelete = "user:delete" // soft-delete a user
+	PermRoleRead   = "role:read"   // list roles
+	PermRoleManage = "role:manage" // create roles
+	PermRoleAssign = "role:assign" // assign or revoke a role for a user
+)
+
+var AllPermissions = []string{PermUserList, PermUserRead, PermUserDelete, PermRoleRead, PermRoleManage, PermRoleAssign}
+
+type User struct {
+	ID                  string
+	Email               string
+	EmailVerifiedAt     *time.Time
+	Name                string
+	PasswordHash        string // empty for accounts that only sign in with OAuth
+	Status              string
+	MustChangePassword  bool
+	FailedLoginAttempts int
+	LockedUntil         *time.Time
+	LastLoginAt         *time.Time
+	PasswordChangedAt   *time.Time
+	Roles               []string
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
+}
+
+type Role struct {
+	ID          string
+	Name        string
+	Description string
+	IsSystem    bool
+	Permissions []string
+}
+
+// RefreshToken is stored hashed; the raw token is only ever seen by the client.
+type RefreshToken struct {
+	ID        string
+	UserID    string
+	TokenHash string
+	ExpiresAt time.Time
+	RevokedAt *time.Time
+}
+
+type OAuthProvider struct {
+	ID          string
+	Code        string
+	Name        string
+	AuthURL     string
+	TokenURL    string
+	UserInfoURL string
+	Scopes      []string
+	Enabled     bool
+}
+
+// Identity links a user to an account at an OAuth provider.
+type Identity struct {
+	ID             string
+	UserID         string
+	ProviderID     string
+	ProviderUserID string
+	Email          string
+}
+
+// AuditEntry is one row of the append-only audit log.
+type AuditEntry struct {
+	ActorID    string
+	Action     string
+	EntityType string
+	EntityID   string
+	Metadata   map[string]any
+}
+
+// Principal is the authenticated caller with the permissions it holds right now.
+type Principal struct {
+	UserID             string
+	Email              string
+	Roles              []string
+	Permissions        []string
+	MustChangePassword bool
+}
+
+func (p Principal) Can(permission string) bool {
+	for _, x := range p.Permissions {
+		if x == permission {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	ErrNotFound           = errors.New("not found")
+	ErrInvalid            = errors.New("invalid input")
+	ErrEmailTaken         = errors.New("email already registered")
+	ErrRoleExists         = errors.New("role already exists")
+	ErrInvalidCredentials = errors.New("invalid email or password")
+	ErrUnauthenticated    = errors.New("unauthenticated")
+	ErrForbidden          = errors.New("permission denied")
+	ErrUnavailable        = errors.New("dependency unavailable")
+)

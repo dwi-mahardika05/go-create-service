@@ -1,0 +1,7 @@
+module {{.ModulePath}}/hello_svc
+
+go {{.GoVersion}}
+
+require {{.ModulePath}}/hello_svc/api v0.0.0
+
+replace {{.ModulePath}}/hello_svc/api => ./api

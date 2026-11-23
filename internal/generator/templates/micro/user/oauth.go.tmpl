@@ -1,0 +1,311 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
+	"golang.org/x/oauth2"
+
+	"{{.ModulePath}}/user_svc/breaker"
+	"{{.ModulePath}}/user_svc/domain"
+)
+
+const oauthStateAudience = "oauth-state"
+
+// oauthConfig builds the OAuth2 client for a provider. The provider's endpoints come from the
+// oauth_providers table; the client id and secret come from the environment. A provider is
+// usable only when it is enabled in the table AND has credentials.
+func (s *Service) oauthConfig(ctx context.Context, code string) (*oauth2.Config, domain.OAuthProvider, error) {
+	p, err := s.store.ProviderByCode(ctx, code)
+	if err != nil {
+		return nil, domain.OAuthProvider{}, err
+	}
+	cl := s.cfg.OAuth[code]
+	if !p.Enabled || cl.ClientID == "" || cl.ClientSecret == "" {
+		return nil, domain.OAuthProvider{}, invalid("oauth provider " + code + " is not enabled")
+	}
+	return &oauth2.Config{
+		ClientID:     cl.ClientID,
+		ClientSecret: cl.ClientSecret,
+		Endpoint:     oauth2.Endpoint{AuthURL: p.AuthURL, TokenURL: p.TokenURL},
+		RedirectURL:  strings.TrimRight(s.cfg.PublicBaseURL, "/") + "/api/v1/auth/oauth/" + code + "/callback",
+		Scopes:       p.Scopes,
+	}, p, nil
+}
+
+// OAuthStart returns the URL to send the browser to and a signed, short-lived state value.
+// The gateway also puts the state in a cookie and compares it on callback, which binds the
+// login to the browser that started it (protection against login CSRF).
+func (s *Service) OAuthStart(ctx context.Context, provider string) (authURL, state string, err error) {
+	cfg, _, err := s.oauthConfig(ctx, provider)
+	if err != nil {
+		return "", "", err
+	}
+	now := time.Now().UTC()
+	state, err = jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
+		Subject:   provider,
+		Issuer:    s.cfg.Issuer,
+		Audience:  jwt.ClaimStrings{oauthStateAudience},
+		IssuedAt:  jwt.NewNumericDate(now),
+		ExpiresAt: jwt.NewNumericDate(now.Add(10 * time.Minute)),
+		ID:        uuid.NewString(),
+	}).SignedString(s.cfg.JWTSecret)
+	if err != nil {
+		return "", "", err
+	}
+	return cfg.AuthCodeURL(state), state, nil
+}
+
+func (s *Service) verifyState(state, provider string) error {
+	var claims jwt.RegisteredClaims
+	_, err := jwt.ParseWithClaims(state, &claims,
+		func(*jwt.Token) (any, error) { return s.cfg.JWTSecret, nil },
+		jwt.WithValidMethods([]string{"HS256"}),
+		jwt.WithIssuer(s.cfg.Issuer),
+		jwt.WithAudience(oauthStateAudience),
+		jwt.WithExpirationRequired(),
+	)
+	if err != nil || claims.Subject != provider {
+		return domain.ErrUnauthenticated
+	}
+	return nil
+}
+
+// OAuthCallback finishes the login: it checks the state, exchanges the code, reads the
+// provider profile, finds or creates the account and returns our own tokens.
+func (s *Service) OAuthCallback(ctx context.Context, provider, code, state string) (Tokens, error) {
+	if code == "" {
+		return Tokens{}, invalid("missing authorization code")
+	}
+	if err := s.verifyState(state, provider); err != nil {
+		return Tokens{}, err
+	}
+	cfg, p, err := s.oauthConfig(ctx, provider)
+	if err != nil {
+		return Tokens{}, err
+	}
+
+	if s.cfg.HTTPClient != nil {
+		ctx = context.WithValue(ctx, oauth2.HTTPClient, s.cfg.HTTPClient)
+	}
+	tok, err := cfg.Exchange(ctx, code)
+	if err != nil {
+		return Tokens{}, oauthError("exchange code", err)
+	}
+	prof, err := fetchProfile(ctx, provider, p, cfg.Client(ctx, tok))
+	if err != nil {
+		return Tokens{}, oauthError("fetch profile", err)
+	}
+
+	u, err := s.userForProfile(ctx, p, prof)
+	if err != nil {
+		return Tokens{}, err
+	}
+	if u.Status != domain.StatusActive {
+		s.audit(ctx, u.ID, "login.failed", "user", u.ID, map[string]any{"reason": "not active", "provider": provider})
+		return Tokens{}, domain.ErrInvalidCredentials
+	}
+	if err := s.store.RecordLoginSuccess(ctx, u.ID); err != nil {
+		log.Printf("record login success: %v", err)
+	}
+	s.audit(ctx, u.ID, "login.success", "user", u.ID, map[string]any{"provider": provider})
+	return s.issue(ctx, u.ID, u.MustChangePassword)
+}
+
+// oauthError hides provider details from the caller; an open circuit breaker is reported as unavailable.
+func oauthError(what string, err error) error {
+	log.Printf("oauth %s: %v", what, err)
+	if errors.Is(err, breaker.ErrOpen) {
+		return domain.ErrUnavailable
+	}
+	return domain.ErrUnauthenticated
+}
+
+type profile struct {
+	ID            string
+	Email         string
+	Name          string
+	EmailVerified bool
+}
+
+// userForProfile maps a provider profile to a local user, linking or creating one as needed.
+func (s *Service) userForProfile(ctx context.Context, p domain.OAuthProvider, prof profile) (domain.User, error) {
+	if prof.ID == "" {
+		return domain.User{}, invalid("the provider did not return an account id")
+	}
+
+	// 1. Already linked.
+	ident, err := s.store.IdentityByProviderUser(ctx, p.ID, prof.ID)
+	if err == nil {
+		return s.store.UserByID(ctx, ident.UserID)
+	}
+	if !errors.Is(err, domain.ErrNotFound) {
+		return domain.User{}, err
+	}
+
+	// 2. New to us: only trust an email address the provider has verified.
+	email := strings.ToLower(strings.TrimSpace(prof.Email))
+	if email == "" || !prof.EmailVerified {
+		return domain.User{}, invalid("the provider did not return a verified email address")
+	}
+
+	u, err := s.store.UserByEmail(ctx, email)
+	switch {
+	case err == nil:
+		if u.EmailVerifiedAt == nil {
+			// Pre-hijack protection: someone could have registered this email with a password of
+			// their own before its real owner signed in with OAuth. Verifying the email through the
+			// provider makes it ours, so the old password and sessions are removed.
+			if err := s.store.MarkEmailVerified(ctx, u.ID); err != nil {
+				return domain.User{}, err
+			}
+			if err := s.store.SetPassword(ctx, u.ID, "", false); err != nil {
+				return domain.User{}, err
+			}
+			if err := s.store.RevokeUserRefreshTokens(ctx, u.ID); err != nil {
+				return domain.User{}, err
+			}
+		}
+	case errors.Is(err, domain.ErrNotFound):
+		now := time.Now().UTC()
+		name := strings.TrimSpace(prof.Name)
+		if name == "" {
+			name = email
+		}
+		u, err = s.store.CreateUser(ctx, domain.User{
+			ID:              uuid.NewString(),
+			Email:           email,
+			EmailVerifiedAt: &now,
+			Name:            name,
+			Status:          domain.StatusActive,
+			CreatedAt:       now,
+			UpdatedAt:       now,
+		})
+		if err != nil {
+			return domain.User{}, err
+		}
+		if err := s.store.AssignRole(ctx, u.ID, domain.RoleUser, ""); err != nil {
+			return domain.User{}, err
+		}
+		s.audit(ctx, u.ID, "user.register", "user", u.ID, map[string]any{"provider": p.Code})
+	default:
+		return domain.User{}, err
+	}
+
+	err = s.store.CreateIdentity(ctx, domain.Identity{
+		ID: uuid.NewString(), UserID: u.ID, ProviderID: p.ID, ProviderUserID: prof.ID, Email: email,
+	})
+	if err != nil {
+		return domain.User{}, err
+	}
+	s.audit(ctx, u.ID, "identity.link", "user", u.ID, map[string]any{"provider": p.Code})
+	return u, nil
+}
+
+func fetchProfile(ctx context.Context, code string, p domain.OAuthProvider, c *http.Client) (profile, error) {
+	switch code {
+	case "google":
+		var v struct {
+			Sub           string `json:"sub"`
+			Email         string `json:"email"`
+			EmailVerified bool   `json:"email_verified"`
+			Name          string `json:"name"`
+		}
+		if err := getJSON(ctx, c, p.UserInfoURL, &v); err != nil {
+			return profile{}, err
+		}
+		return profile{ID: v.Sub, Email: v.Email, Name: v.Name, EmailVerified: v.EmailVerified}, nil
+
+	case "github":
+		var u struct {
+			ID    int64  `json:"id"`
+			Login string `json:"login"`
+			Name  string `json:"name"`
+		}
+		if err := getJSON(ctx, c, p.UserInfoURL, &u); err != nil {
+			return profile{}, err
+		}
+		// The public profile email may be hidden, so read the verified primary one explicitly.
+		var emails []struct {
+			Email    string `json:"email"`
+			Primary  bool   `json:"primary"`
+			Verified bool   `json:"verified"`
+		}
+		if err := getJSON(ctx, c, strings.TrimRight(p.UserInfoURL, "/")+"/emails", &emails); err != nil {
+			return profile{}, err
+		}
+		prof := profile{ID: fmt.Sprint(u.ID), Name: u.Name}
+		if prof.Name == "" {
+			prof.Name = u.Login
+		}
+		for _, e := range emails {
+			if e.Primary && e.Verified {
+				prof.Email, prof.EmailVerified = e.Email, true
+				break
+			}
+		}
+		return prof, nil
+	}
+	return profile{}, fmt.Errorf("unsupported oauth provider %q", code)
+}
+
+func getJSON(ctx context.Context, c *http.Client, url string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/json")
+	res, err := c.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("GET %s: status %d", url, res.StatusCode)
+	}
+	return json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(out)
+}
+
+// NewBreakerClient returns an HTTP client whose requests go through a circuit breaker:
+// transport errors and 5xx responses count as failures, 4xx responses do not.
+func NewBreakerClient(br *breaker.Breaker, timeout time.Duration) *http.Client {
+	return &http.Client{Timeout: timeout, Transport: &breakerTransport{base: http.DefaultTransport, br: br}}
+}
+
+type breakerTransport struct {
+	base http.RoundTripper
+	br   *breaker.Breaker
+}
+
+var errUpstream = errors.New("upstream server error")
+
+func (t *breakerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	var res *http.Response
+	err := t.br.Execute(func() error {
+		var rerr error
+		res, rerr = t.base.RoundTrip(req)
+		if rerr != nil {
+			return rerr
+		}
+		if res.StatusCode >= 500 {
+			return errUpstream
+		}
+		return nil
+	})
+	if errors.Is(err, breaker.ErrOpen) {
+		return nil, err
+	}
+	if res != nil {
+		return res, nil // a 5xx response is still a response; the caller reads its status
+	}
+	return nil, err
+}

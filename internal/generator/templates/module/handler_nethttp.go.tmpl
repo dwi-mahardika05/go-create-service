@@ -1,0 +1,144 @@
+{{- $router := "Router"}}{{if not .L.Embedded}}{{$router = "httpx.Router"}}{{end -}}
+package {{pkg .L.Handler}}
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"strconv"
+	"strings"
+{{- if eq .Framework "chi"}}
+
+	"github.com/go-chi/chi/v5"
+{{- end}}
+
+	consts "{{imp .L.Constants}}"
+	domain "{{imp .L.Domain}}"
+	dto "{{imp .L.Dto}}"
+{{- if not .L.Embedded}}
+	httpx "{{imp .L.Router}}"
+{{- end}}
+)
+
+// {{.Camel}}Service is the use case this handler depends on (defined here, implemented in core).
+type {{.Camel}}Service interface {
+	Create(ctx context.Context, name string) (domain.{{.Camel}}, error)
+	Get(ctx context.Context, id string) (domain.{{.Camel}}, error)
+	List(ctx context.Context, limit, offset int) ([]domain.{{.Camel}}, error)
+	Update(ctx context.Context, id, name string) (domain.{{.Camel}}, error)
+	Delete(ctx context.Context, id string) error
+}
+
+type {{.Camel}}Handler struct{ svc {{.Camel}}Service }
+
+func New{{.Camel}}Handler(s {{.Camel}}Service) *{{.Camel}}Handler { return &{{.Camel}}Handler{svc: s} }
+
+// {{.Lower}}Input is the JSON body of create and update.
+type {{.Lower}}Input struct {
+	Name string `json:"name"`
+}
+
+func (h *{{.Camel}}Handler) InitializeRoute(r {{$router}}) {
+{{- if eq .Framework "chi"}}
+	r.Get("/api/v1/{{.Route}}", h.list)
+	r.Post("/api/v1/{{.Route}}", h.create)
+	r.Get("/api/v1/{{.Route}}/{id}", h.get)
+	r.Put("/api/v1/{{.Route}}/{id}", h.update)
+	r.Delete("/api/v1/{{.Route}}/{id}", h.delete)
+{{- else}}
+	r.HandleFunc("GET /api/v1/{{.Route}}", h.list)
+	r.HandleFunc("POST /api/v1/{{.Route}}", h.create)
+	r.HandleFunc("GET /api/v1/{{.Route}}/{id}", h.get)
+	r.HandleFunc("PUT /api/v1/{{.Route}}/{id}", h.update)
+	r.HandleFunc("DELETE /api/v1/{{.Route}}/{id}", h.delete)
+{{- end}}
+}
+
+func (h *{{.Camel}}Handler) list(w http.ResponseWriter, req *http.Request) {
+	limit, _ := strconv.Atoi(req.URL.Query().Get("limit"))
+	offset, _ := strconv.Atoi(req.URL.Query().Get("offset"))
+	items, err := h.svc.List(req.Context(), limit, offset)
+	if err != nil {
+		h.fail(w, http.StatusInternalServerError, err)
+		return
+	}
+	h.write(w, http.StatusOK, dto.Response{Code: http.StatusOK, Message: "ok", Data: items})
+}
+
+func (h *{{.Camel}}Handler) create(w http.ResponseWriter, req *http.Request) {
+	in, ok := h.decode(w, req)
+	if !ok {
+		return
+	}
+	v, err := h.svc.Create(req.Context(), in.Name)
+	if err != nil {
+		h.fail(w, http.StatusInternalServerError, err)
+		return
+	}
+	h.write(w, http.StatusCreated, dto.Response{Code: http.StatusCreated, Message: "created", Data: v})
+}
+
+func (h *{{.Camel}}Handler) get(w http.ResponseWriter, req *http.Request) {
+	v, err := h.svc.Get(req.Context(), {{if eq .Framework "chi"}}chi.URLParam(req, "id"){{else}}req.PathValue("id"){{end}})
+	if err != nil {
+		h.fail(w, http.StatusInternalServerError, err)
+		return
+	}
+	h.write(w, http.StatusOK, dto.Response{Code: http.StatusOK, Message: "ok", Data: v})
+}
+
+func (h *{{.Camel}}Handler) update(w http.ResponseWriter, req *http.Request) {
+	in, ok := h.decode(w, req)
+	if !ok {
+		return
+	}
+	v, err := h.svc.Update(req.Context(), {{if eq .Framework "chi"}}chi.URLParam(req, "id"){{else}}req.PathValue("id"){{end}}, in.Name)
+	if err != nil {
+		h.fail(w, http.StatusInternalServerError, err)
+		return
+	}
+	h.write(w, http.StatusOK, dto.Response{Code: http.StatusOK, Message: "updated", Data: v})
+}
+
+func (h *{{.Camel}}Handler) delete(w http.ResponseWriter, req *http.Request) {
+	if err := h.svc.Delete(req.Context(), {{if eq .Framework "chi"}}chi.URLParam(req, "id"){{else}}req.PathValue("id"){{end}}); err != nil {
+		h.fail(w, http.StatusInternalServerError, err)
+		return
+	}
+	h.write(w, http.StatusOK, dto.Response{Code: http.StatusOK, Message: "deleted"})
+}
+
+// decode reads and validates the JSON body; it writes the error response itself when it fails.
+func (h *{{.Camel}}Handler) decode(w http.ResponseWriter, req *http.Request) ({{.Lower}}Input, bool) {
+	var in {{.Lower}}Input
+	if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, 1<<20)).Decode(&in); err != nil {
+		h.fail(w, http.StatusBadRequest, errors.New("invalid JSON body"))
+		return in, false
+	}
+	if strings.TrimSpace(in.Name) == "" {
+		h.fail(w, http.StatusBadRequest, errors.New("name is required"))
+		return in, false
+	}
+	return in, true
+}
+
+func (h *{{.Camel}}Handler) write(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// fail maps consts.ErrNoData to 404 and hides the details of server errors from the client.
+func (h *{{.Camel}}Handler) fail(w http.ResponseWriter, code int, err error) {
+	if errors.Is(err, consts.ErrNoData) {
+		code = http.StatusNotFound
+	}
+	msg := err.Error()
+	if code >= http.StatusInternalServerError {
+		log.Printf("{{.Name}}: %v", err)
+		msg = "internal server error"
+	}
+	h.write(w, code, dto.Response{Code: code, Message: msg})
+}

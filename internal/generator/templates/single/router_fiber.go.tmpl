@@ -1,0 +1,28 @@
+package {{pkg .L.Router}}
+
+import (
+	"net/http"
+
+	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v2/middleware/adaptor"
+	"github.com/gofiber/fiber/v2/middleware/logger"
+	fiberrecover "github.com/gofiber/fiber/v2/middleware/recover"
+)
+
+type Router = *fiber.App
+
+// Handler is implemented by every HTTP handler; InitializeRoute registers its routes.
+type Handler interface {
+	InitializeRoute(r Router)
+}
+
+func NewRouter() Router {
+	app := fiber.New(fiber.Config{DisableStartupMessage: true})
+	app.Use(fiberrecover.New(), logger.New())
+	return app
+}
+
+// Mount registers a plain net/http handler. A trailing "*" matches a subtree.
+func Mount(r Router, method, path string, h http.Handler) {
+	r.Add(method, path, adaptor.HTTPHandler(h))
+}

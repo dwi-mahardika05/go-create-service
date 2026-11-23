@@ -1,0 +1,142 @@
+package security
+
+import (
+	"context"
+	"net/http"
+	"strings"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+
+	userv1 "{{.ModulePath}}/user_svc/api/user/v1"
+
+	"{{.ModulePath}}/gateway/utils"
+)
+
+// Permissions understood by the gateway. Keep these strings in sync with user_svc/domain/domain.go.
+const (
+	PermUserList   = "user:list"
+	PermUserRead   = "user:read"
+	PermUserDelete = "user:delete"
+	PermRoleRead   = "role:read"
+	PermRoleManage = "role:manage"
+	PermRoleAssign = "role:assign"
+)
+
+// Principal is the authenticated caller as reported by user_svc.
+type Principal struct {
+	UserID             string
+	Email              string
+	Roles              []string
+	Permissions        []string
+	MustChangePassword bool
+}
+
+func (p Principal) Can(permission string) bool {
+	for _, x := range p.Permissions {
+		if x == permission {
+			return true
+		}
+	}
+	return false
+}
+
+type (
+	principalKey struct{}
+	tokenKey     struct{}
+)
+
+func PrincipalFrom(ctx context.Context) (Principal, bool) {
+	p, ok := ctx.Value(principalKey{}).(Principal)
+	return p, ok
+}
+
+// WithOutgoingToken copies the caller's bearer token into outgoing gRPC metadata so the
+// backend service can verify the caller itself. It does nothing when there is no token.
+func WithOutgoingToken(ctx context.Context) context.Context {
+	if token, ok := ctx.Value(tokenKey{}).(string); ok && token != "" {
+		return metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+token)
+	}
+	return ctx
+}
+
+// Authenticate verifies the bearer token with user_svc and stores the principal in the request context.
+func Authenticate(users userv1.UserServiceClient) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+			if !ok || token == "" {
+				deny(w, http.StatusUnauthorized, "missing bearer token")
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+			defer cancel()
+			res, err := users.ValidateToken(ctx, &userv1.ValidateTokenRequest{AccessToken: token})
+			if err != nil {
+				if c := status.Code(err); c == codes.Unavailable || c == codes.DeadlineExceeded {
+					deny(w, http.StatusServiceUnavailable, "authentication service unavailable")
+					return
+				}
+				deny(w, http.StatusUnauthorized, "invalid or expired token")
+				return
+			}
+			p := Principal{
+				UserID: res.GetUserId(), Email: res.GetEmail(), Roles: res.GetRoles(),
+				Permissions: res.GetPermissions(), MustChangePassword: res.GetMustChangePassword(),
+			}
+			reqCtx := context.WithValue(r.Context(), principalKey{}, p)
+			reqCtx = context.WithValue(reqCtx, tokenKey{}, token)
+			next.ServeHTTP(w, r.WithContext(reqCtx))
+		})
+	}
+}
+
+// RequirePasswordChanged blocks accounts that still have to change their initial password
+// (for example the seeded admin). Apply it to every route except /me and /me/password.
+func RequirePasswordChanged(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if p, ok := PrincipalFrom(r.Context()); ok && p.MustChangePassword {
+			deny(w, http.StatusForbidden, "password change required: POST /api/v1/me/password")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// RequirePermission rejects callers that lack the permission. It must run after Authenticate.
+// user_svc checks the same permission again, so this is an early exit, not the only guard.
+func RequirePermission(permission string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			p, ok := PrincipalFrom(r.Context())
+			if !ok {
+				deny(w, http.StatusUnauthorized, "not authenticated")
+				return
+			}
+			if !p.Can(permission) {
+				deny(w, http.StatusForbidden, "permission denied")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// SecureHeaders adds a few conservative response headers.
+func SecureHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func deny(w http.ResponseWriter, code int, msg string) {
+	if code == http.StatusUnauthorized {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+	}
+	utils.JSON(w, code, utils.Response{Code: code, Message: msg})
+}

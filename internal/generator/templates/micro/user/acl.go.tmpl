@@ -1,0 +1,144 @@
+package core
+
+import (
+	"context"
+	"strings"
+
+	"github.com/google/uuid"
+
+	"{{.ModulePath}}/user_svc/domain"
+)
+
+func require(p domain.Principal, permission string) error {
+	if !p.Can(permission) {
+		return domain.ErrForbidden
+	}
+	return nil
+}
+
+// GetUser returns a user. Anyone may read themselves; reading others needs user:read.
+func (s *Service) GetUser(ctx context.Context, p domain.Principal, id string) (domain.User, error) {
+	if id != p.UserID {
+		if err := require(p, domain.PermUserRead); err != nil {
+			return domain.User{}, err
+		}
+	}
+	u, err := s.store.UserByID(ctx, id)
+	if err != nil {
+		return domain.User{}, err
+	}
+	u.Roles, err = s.store.UserRoles(ctx, id)
+	if err != nil {
+		return domain.User{}, err
+	}
+	return u, nil
+}
+
+// ListUsers needs user:list. limit is clamped to 1..100 (default 20).
+func (s *Service) ListUsers(ctx context.Context, p domain.Principal, limit, offset int) ([]domain.User, error) {
+	if err := require(p, domain.PermUserList); err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	users, err := s.store.ListUsers(ctx, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	for i := range users {
+		if users[i].Roles, err = s.store.UserRoles(ctx, users[i].ID); err != nil {
+			return nil, err
+		}
+	}
+	return users, nil
+}
+
+// DeleteUser soft-deletes a user (the row stays, with deleted_at set) and ends their sessions.
+func (s *Service) DeleteUser(ctx context.Context, p domain.Principal, id string) error {
+	if err := require(p, domain.PermUserDelete); err != nil {
+		return err
+	}
+	if id == p.UserID {
+		return invalid("you cannot delete your own account")
+	}
+	if err := s.store.SoftDeleteUser(ctx, id, p.UserID); err != nil {
+		return err
+	}
+	if err := s.store.RevokeUserRefreshTokens(ctx, id); err != nil {
+		return err
+	}
+	s.audit(ctx, p.UserID, "user.delete", "user", id, nil)
+	return nil
+}
+
+// CreateRole needs role:manage. Permissions must come from domain.AllPermissions.
+func (s *Service) CreateRole(ctx context.Context, p domain.Principal, name, description string, permissions []string) (domain.Role, error) {
+	if err := require(p, domain.PermRoleManage); err != nil {
+		return domain.Role{}, err
+	}
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" || len(name) > 100 {
+		return domain.Role{}, invalid("role name is required (max 100 characters)")
+	}
+	known := map[string]bool{}
+	for _, perm := range domain.AllPermissions {
+		known[perm] = true
+	}
+	for _, perm := range permissions {
+		if !known[perm] {
+			return domain.Role{}, invalid("unknown permission " + perm)
+		}
+	}
+	r, err := s.store.CreateRole(ctx, domain.Role{
+		ID:          uuid.NewString(),
+		Name:        name,
+		Description: strings.TrimSpace(description),
+		Permissions: permissions,
+	}, p.UserID)
+	if err != nil {
+		return domain.Role{}, err
+	}
+	s.audit(ctx, p.UserID, "role.create", "role", r.ID, map[string]any{"name": r.Name})
+	return r, nil
+}
+
+func (s *Service) ListRoles(ctx context.Context, p domain.Principal) ([]domain.Role, error) {
+	if err := require(p, domain.PermRoleRead); err != nil {
+		return nil, err
+	}
+	return s.store.ListRoles(ctx)
+}
+
+func (s *Service) AssignRole(ctx context.Context, p domain.Principal, userID, role string) error {
+	if err := require(p, domain.PermRoleAssign); err != nil {
+		return err
+	}
+	if _, err := s.store.UserByID(ctx, userID); err != nil {
+		return err
+	}
+	role = strings.ToLower(strings.TrimSpace(role))
+	if err := s.store.AssignRole(ctx, userID, role, p.UserID); err != nil {
+		return err
+	}
+	s.audit(ctx, p.UserID, "role.assign", "user", userID, map[string]any{"role": role})
+	return nil
+}
+
+func (s *Service) RevokeRole(ctx context.Context, p domain.Principal, userID, role string) error {
+	if err := require(p, domain.PermRoleAssign); err != nil {
+		return err
+	}
+	role = strings.ToLower(strings.TrimSpace(role))
+	if err := s.store.RevokeRole(ctx, userID, role); err != nil {
+		return err
+	}
+	s.audit(ctx, p.UserID, "role.revoke", "user", userID, map[string]any{"role": role})
+	return nil
+}

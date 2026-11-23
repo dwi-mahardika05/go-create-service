@@ -1,0 +1,24 @@
+package server
+
+import (
+	"context"
+
+	"{{.ModulePath}}/hello_svc/config"
+	"{{.ModulePath}}/hello_svc/core"
+	"{{.ModulePath}}/hello_svc/handler"
+	"{{.ModulePath}}/hello_svc/lifecycle"
+)
+
+// Run starts hello_svc under the lifecycle manager: SIGTERM/SIGINT marks the gRPC health
+// service NOT_SERVING, optionally drains, finishes in-flight calls and exits.
+func Run(ctx context.Context, c *config.Config) error {
+	opts := lifecycle.Options{ShutdownTimeout: c.ShutdownTimeout, DrainDelay: c.ShutdownDrain}
+	return lifecycle.Run(ctx, opts, func(m *lifecycle.Manager) error {
+		g := NewGRPCServer(":" + c.GRPCPort)
+		handler.NewHello(core.NewGreeter()).Register(g.Server())
+
+		m.BeforeStop(func() { g.SetServing(false) })
+		m.Server("grpc", g.Serve, g.Shutdown)
+		return nil
+	})
+}

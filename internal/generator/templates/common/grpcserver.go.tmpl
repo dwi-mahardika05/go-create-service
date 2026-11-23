@@ -1,0 +1,96 @@
+package {{.Pkg}}
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net"
+	"runtime/debug"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/reflection"
+	"google.golang.org/grpc/status"
+)
+
+// GRPCServer is a gRPC server with panic recovery, the standard health service and
+// reflection. Register services on Server(), then hand Serve/Shutdown to the lifecycle manager.
+type GRPCServer struct {
+	srv    *grpc.Server
+	health *health.Server
+	addr   string
+}
+
+// NewGRPCServer applies recovery as the outermost interceptor; opts are added after it.
+func NewGRPCServer(addr string, opts ...grpc.ServerOption) *GRPCServer {
+	all := append([]grpc.ServerOption{
+		grpc.ChainUnaryInterceptor(recoverUnary),
+		grpc.ChainStreamInterceptor(recoverStream),
+	}, opts...)
+	s := grpc.NewServer(all...)
+	h := health.NewServer()
+	healthpb.RegisterHealthServer(s, h)
+	reflection.Register(s)
+	return &GRPCServer{srv: s, health: h, addr: addr}
+}
+
+func (g *GRPCServer) Server() *grpc.Server { return g.srv }
+
+// SetServing flips the standard gRPC health status (SERVING / NOT_SERVING).
+func (g *GRPCServer) SetServing(ok bool) {
+	if ok {
+		g.health.Resume()
+		return
+	}
+	g.health.Shutdown()
+}
+
+func (g *GRPCServer) Serve() error {
+	lis, err := net.Listen("tcp", g.addr)
+	if err != nil {
+		return err
+	}
+	log.Printf("grpc server listening on %s", g.addr)
+	if err := g.srv.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+		return err
+	}
+	return nil
+}
+
+// Shutdown finishes in-flight calls, then forces a stop when ctx expires.
+func (g *GRPCServer) Shutdown(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		g.srv.GracefulStop()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		g.srv.Stop()
+		return ctx.Err()
+	}
+}
+
+func recoverUnary(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (resp any, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("panic in %s: %v\n%s", info.FullMethod, r, debug.Stack())
+			err = status.Error(codes.Internal, "internal error")
+		}
+	}()
+	return next(ctx, req)
+}
+
+func recoverStream(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, next grpc.StreamHandler) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("panic in %s: %v\n%s", info.FullMethod, r, debug.Stack())
+			err = status.Error(codes.Internal, "internal error")
+		}
+	}()
+	return next(srv, ss)
+}

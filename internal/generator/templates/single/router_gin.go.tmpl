@@ -1,0 +1,29 @@
+package {{pkg .L.Router}}
+
+import (
+	"net/http"
+	"strings"
+
+	"github.com/gin-gonic/gin"
+)
+
+type Router = *gin.Engine
+
+// Handler is implemented by every HTTP handler; InitializeRoute registers its routes.
+type Handler interface {
+	InitializeRoute(r Router)
+}
+
+func NewRouter() Router {
+	r := gin.New()
+	r.Use(gin.Logger(), gin.Recovery())
+	return r
+}
+
+// Mount registers a plain net/http handler. A trailing "*" matches a subtree.
+func Mount(r Router, method, path string, h http.Handler) {
+	if strings.HasSuffix(path, "*") {
+		path += "any"
+	}
+	r.Handle(method, path, gin.WrapH(h))
+}

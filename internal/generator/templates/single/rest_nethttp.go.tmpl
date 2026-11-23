@@ -1,0 +1,52 @@
+package {{pkg .L.Rest}}
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+
+	consts "{{imp .L.Constants}}"
+	domain "{{imp .L.Domain}}"
+	dto "{{imp .L.Dto}}"
+	httpx "{{imp .L.Router}}"
+)
+
+// Greeter is the use case this handler depends on (defined here, implemented in core).
+type Greeter interface {
+	Greet(ctx context.Context, name string) (domain.Greeting, error)
+}
+
+type Handler struct{ greeter Greeter }
+
+func New(g Greeter) *Handler { return &Handler{greeter: g} }
+
+func (h *Handler) InitializeRoute(r httpx.Router) {
+{{- if eq .Framework "chi"}}
+	r.Get("/api/v1/hello", h.hello)
+{{- else}}
+	r.HandleFunc("GET /api/v1/hello", h.hello)
+{{- end}}
+}
+
+func (h *Handler) hello(w http.ResponseWriter, req *http.Request) {
+	g, err := h.greeter.Greet(req.Context(), req.URL.Query().Get("name"))
+	if err != nil {
+		jsonErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, dto.Response{Code: http.StatusOK, Message: "ok", Data: g})
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func jsonErr(w http.ResponseWriter, code int, err error) {
+	if errors.Is(err, consts.ErrNoData) {
+		code = http.StatusNotFound
+	}
+	writeJSON(w, code, dto.Response{Code: code, Message: err.Error()})
+}

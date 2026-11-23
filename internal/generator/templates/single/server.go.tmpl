@@ -1,0 +1,122 @@
+package {{pkg .L.Server}}
+
+import (
+	"context"
+{{- if .HTTP}}
+	"errors"
+{{- end}}
+
+	cfg "{{imp .L.Config}}"
+	core "{{imp .L.Core}}"
+	lifecycle "{{imp .L.Lifecycle}}"
+{{- if .HTTP}}
+	httpx "{{imp .L.Router}}"
+{{- end}}
+{{- if .REST}}
+	resthello "{{imp .L.Rest}}"
+{{- end}}
+{{- if .GraphQL}}
+	gqlapi "{{imp .L.GraphQL}}"
+{{- end}}
+{{- if .WebSocket}}
+	wsapi "{{imp .L.WS}}"
+{{- end}}
+{{- if .SOAP}}
+	soapapi "{{imp .L.SOAP}}"
+{{- end}}
+{{- if .GRPC}}
+	grpcapi "{{imp .L.GRPC}}"
+{{- end}}
+{{- if .DB}}
+	dbx "{{imp .L.DB}}"
+	repo "{{imp .L.Repo}}"
+{{- end}}
+{{- if .Redis}}
+	redisx "{{imp .L.Redis}}"
+{{- end}}
+)
+
+// Run wires dependencies and runs every transport under the lifecycle manager:
+// resources open first, servers start, and on SIGTERM/SIGINT or a server failure
+// everything stops gracefully in reverse order.
+func Run(ctx context.Context, c *cfg.Config) error {
+	opts := lifecycle.Options{ShutdownTimeout: c.ShutdownTimeout, DrainDelay: c.ShutdownDrain}
+	return lifecycle.Run(ctx, opts, func(m *lifecycle.Manager) error {
+		greeter := core.NewGreeter()
+{{- if eq .DB "mongodb"}}
+
+		rw, err := dbx.NewReaderWriter(ctx, c.DatabaseURL, c.DatabaseName)
+		if err != nil {
+			return err
+		}
+		m.OnClose("database", rw.Close)
+		_ = repo.New(rw.Reader, rw.Writer) // pass repositories to your core logic here
+{{- else if .DB}}
+
+		rw, err := dbx.NewReaderWriter(ctx, c.DatabaseURL, c.DatabaseReadURL)
+		if err != nil {
+			return err
+		}
+		m.OnClose("database", rw.Close)
+		_ = repo.New(rw.Reader, rw.Writer) // pass repositories to your core logic here
+{{- end}}
+{{- if .Redis}}
+
+		cache := redisx.New(c.RedisAddr, c.RedisPassword, c.RedisDB)
+		m.OnClose("redis", func(context.Context) error { return cache.Close() })
+		if err := cache.Ping(ctx); err != nil {
+			return err
+		}
+{{- end}}
+{{- if .HTTP}}
+
+		router := httpx.NewRouter()
+		handlers := []httpx.Handler{}
+{{- if .REST}}
+		handlers = append(handlers, resthello.New(greeter))
+{{- end}}
+{{- if .GraphQL}}
+		gql, err := gqlapi.New(greeter)
+		if err != nil {
+			return err
+		}
+		handlers = append(handlers, gql)
+{{- end}}
+{{- if .WebSocket}}
+		handlers = append(handlers, wsapi.New(greeter))
+{{- end}}
+{{- if .SOAP}}
+		handlers = append(handlers, soapapi.New(greeter))
+{{- end}}
+
+		// Readiness: not shutting down, and every dependency answers.
+		ready := func(ctx context.Context) error {
+			if !m.Ready() {
+				return errors.New("shutting down")
+			}
+{{- if .DB}}
+			if err := rw.Ping(ctx); err != nil {
+				return err
+			}
+{{- end}}
+{{- if .Redis}}
+			if err := cache.Ping(ctx); err != nil {
+				return err
+			}
+{{- end}}
+			return nil
+		}
+		httpx.RegisterHandler(router, ready, handlers...)
+
+		httpServer := httpx.NewServer(router, ":"+c.HTTPPort)
+		m.Server("http", httpServer.Serve, httpServer.Shutdown)
+{{- end}}
+{{- if .GRPC}}
+
+		grpcServer := grpcapi.NewServer(":"+c.GRPCPort, grpcapi.NewHelloService(greeter))
+		m.BeforeStop(func() { grpcServer.SetServing(false) })
+		m.Server("grpc", grpcServer.Serve, grpcServer.Shutdown)
+{{- end}}
+		return nil
+	})
+}

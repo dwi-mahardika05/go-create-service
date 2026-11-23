@@ -1,0 +1,72 @@
+package {{pkg .L.GraphQL}}
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+
+	"github.com/graphql-go/graphql"
+
+	domain "{{imp .L.Domain}}"
+	httpx "{{imp .L.Router}}"
+)
+
+// Greeter is the use case this handler depends on (defined here, implemented in core).
+type Greeter interface {
+	Greet(ctx context.Context, name string) (domain.Greeting, error)
+}
+
+type Handler struct{ schema graphql.Schema }
+
+// New builds the schema: query { hello(name: String): String }.
+func New(g Greeter) (*Handler, error) {
+	query := graphql.NewObject(graphql.ObjectConfig{
+		Name: "Query",
+		Fields: graphql.Fields{
+			"hello": &graphql.Field{
+				Type: graphql.String,
+				Args: graphql.FieldConfigArgument{
+					"name": &graphql.ArgumentConfig{Type: graphql.String},
+				},
+				Resolve: func(p graphql.ResolveParams) (interface{}, error) {
+					name, _ := p.Args["name"].(string)
+					res, err := g.Greet(p.Context, name)
+					if err != nil {
+						return nil, err
+					}
+					return res.Message, nil
+				},
+			},
+		},
+	})
+	schema, err := graphql.NewSchema(graphql.SchemaConfig{Query: query})
+	if err != nil {
+		return nil, err
+	}
+	return &Handler{schema: schema}, nil
+}
+
+func (h *Handler) InitializeRoute(r httpx.Router) {
+	httpx.Mount(r, http.MethodPost, "/graphql", http.HandlerFunc(h.serve))
+}
+
+func (h *Handler) serve(w http.ResponseWriter, req *http.Request) {
+	var body struct {
+		Query         string         `json:"query"`
+		Variables     map[string]any `json:"variables"`
+		OperationName string         `json:"operationName"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, 1<<20)).Decode(&body); err != nil {
+		http.Error(w, "invalid request body", http.StatusBadRequest)
+		return
+	}
+	res := graphql.Do(graphql.Params{
+		Schema:         h.schema,
+		RequestString:  body.Query,
+		VariableValues: body.Variables,
+		OperationName:  body.OperationName,
+		Context:        req.Context(),
+	})
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(res)
+}

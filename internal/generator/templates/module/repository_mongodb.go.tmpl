@@ -1,0 +1,109 @@
+package {{pkg .L.Repo}}
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
+
+	consts "{{imp .L.Constants}}"
+	domain "{{imp .L.Domain}}"
+)
+
+// {{.Lower}}Collection is created, with its indexes, by the create_{{.Table}} migration.
+const {{.Lower}}Collection = "{{.Table}}"
+
+// {{.Lower}}Doc is the stored shape. deleted_at is always present: null while the record is
+// live, a date once it is soft-deleted.
+type {{.Lower}}Doc struct {
+	ID        string     `bson:"_id"`
+	Name      string     `bson:"name"`
+	CreatedAt time.Time  `bson:"created_at"`
+	UpdatedAt time.Time  `bson:"updated_at"`
+	DeletedAt *time.Time `bson:"deleted_at"`
+}
+
+func (d {{.Lower}}Doc) entity() domain.{{.Camel}} {
+	return domain.{{.Camel}}{ID: d.ID, Name: d.Name, CreatedAt: d.CreatedAt, UpdatedAt: d.UpdatedAt}
+}
+
+// {{.Camel}}Repository stores {{.Name}} records in MongoDB. Reads use reader, writes use writer.
+// Deletes are soft and every read filters on deleted_at being null.
+//
+// Update in the service reads the record first through reader; if your secondaries lag
+// noticeably, change Get to read from writer.
+type {{.Camel}}Repository struct {
+	reader *mongo.Database
+	writer *mongo.Database
+}
+
+func New{{.Camel}}Repository(reader, writer *mongo.Database) *{{.Camel}}Repository {
+	return &{{.Camel}}Repository{reader: reader, writer: writer}
+}
+
+func (r *{{.Camel}}Repository) Create(ctx context.Context, v domain.{{.Camel}}) error {
+	_, err := r.writer.Collection({{.Lower}}Collection).InsertOne(ctx,
+		{{.Lower}}Doc{ID: v.ID, Name: v.Name, CreatedAt: v.CreatedAt, UpdatedAt: v.UpdatedAt})
+	return err
+}
+
+func (r *{{.Camel}}Repository) Get(ctx context.Context, id string) (domain.{{.Camel}}, error) {
+	var d {{.Lower}}Doc
+	err := r.reader.Collection({{.Lower}}Collection).FindOne(ctx, bson.M{"_id": id, "deleted_at": nil}).Decode(&d)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return domain.{{.Camel}}{}, consts.ErrNoData
+	}
+	if err != nil {
+		return domain.{{.Camel}}{}, err
+	}
+	return d.entity(), nil
+}
+
+func (r *{{.Camel}}Repository) List(ctx context.Context, limit, offset int) ([]domain.{{.Camel}}, error) {
+	opts := options.Find().
+		SetSort(bson.D{{"{{"}}Key: "created_at", Value: 1}, {Key: "_id", Value: 1}}).
+		SetLimit(int64(limit)).
+		SetSkip(int64(offset))
+	cur, err := r.reader.Collection({{.Lower}}Collection).Find(ctx, bson.M{"deleted_at": nil}, opts)
+	if err != nil {
+		return nil, err
+	}
+	var docs []{{.Lower}}Doc
+	if err := cur.All(ctx, &docs); err != nil {
+		return nil, err
+	}
+	out := make([]domain.{{.Camel}}, 0, len(docs))
+	for _, d := range docs {
+		out = append(out, d.entity())
+	}
+	return out, nil
+}
+
+func (r *{{.Camel}}Repository) Update(ctx context.Context, v domain.{{.Camel}}) error {
+	res, err := r.writer.Collection({{.Lower}}Collection).UpdateOne(ctx,
+		bson.M{"_id": v.ID, "deleted_at": nil},
+		bson.M{"$set": bson.M{"name": v.Name, "updated_at": v.UpdatedAt}})
+	return r.matched(res, err)
+}
+
+func (r *{{.Camel}}Repository) Delete(ctx context.Context, id string) error {
+	now := time.Now().UTC()
+	res, err := r.writer.Collection({{.Lower}}Collection).UpdateOne(ctx,
+		bson.M{"_id": id, "deleted_at": nil},
+		bson.M{"$set": bson.M{"deleted_at": now, "updated_at": now}})
+	return r.matched(res, err)
+}
+
+// matched reports consts.ErrNoData when an update matched no live document.
+func (r *{{.Camel}}Repository) matched(res *mongo.UpdateResult, err error) error {
+	if err != nil {
+		return err
+	}
+	if res.MatchedCount == 0 {
+		return consts.ErrNoData
+	}
+	return nil
+}

@@ -1,0 +1,324 @@
+package handler
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"net/http"
+	"os"
+	"strconv"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+
+	hellov1 "{{.ModulePath}}/hello_svc/api/hello/v1"
+	userv1 "{{.ModulePath}}/user_svc/api/user/v1"
+
+	"{{.ModulePath}}/gateway/security"
+	"{{.ModulePath}}/gateway/service"
+	"{{.ModulePath}}/gateway/utils"
+)
+
+const (
+	backendTimeout = 5 * time.Second
+	stateCookie    = "oauth_state"
+	oauthPath      = "/api/v1/auth/oauth/"
+)
+
+type handler struct{ clients *service.Clients }
+
+// New builds the gateway router. It authenticates callers, applies early permission checks
+// and forwards requests over gRPC; business rules stay in the services.
+//
+// Health: GET /hc and /livez (process is up), GET /readyz (ready reports shutdown state and backends).
+// Panics in handlers are recovered by middleware.Recoverer and answered with a 500.
+func New(clients *service.Clients, ready func(context.Context) error) http.Handler {
+	h := &handler{clients: clients}
+
+	r := chi.NewRouter()
+	r.Use(middleware.RequestID, middleware.RealIP, middleware.Logger, middleware.Recoverer, security.SecureHeaders)
+
+	live := func(w http.ResponseWriter, _ *http.Request) {
+		utils.JSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	}
+	r.Get("/hc", live)
+	r.Get("/livez", live)
+	r.Get("/readyz", func(w http.ResponseWriter, req *http.Request) {
+		ctx, cancel := context.WithTimeout(req.Context(), 2*time.Second)
+		defer cancel()
+		if err := ready(ctx); err != nil {
+			utils.JSON(w, http.StatusServiceUnavailable, map[string]string{"status": "not ready"})
+			return
+		}
+		utils.JSON(w, http.StatusOK, map[string]string{"status": "ready"})
+	})
+
+	// Works from the repo root (go run ./gateway) and from inside the gateway dir / container.
+	base := "."
+	if _, err := os.Stat("swagger.yaml"); err != nil {
+		base = "gateway"
+	}
+	r.Get("/swagger.yaml", func(w http.ResponseWriter, req *http.Request) {
+		http.ServeFile(w, req, base+"/swagger.yaml")
+	})
+	r.Handle("/swagger/*", http.StripPrefix("/swagger/", http.FileServer(http.Dir(base+"/static/swagger-ui"))))
+
+	r.Route("/api/v1", func(api chi.Router) {
+		// Public
+		api.Post("/auth/register", h.register)
+		api.Post("/auth/login", h.login)
+		api.Post("/auth/refresh", h.refresh)
+		api.Post("/auth/logout", h.logout)
+		api.Get("/auth/oauth/{provider}/login", h.oauthStart)
+		api.Get("/auth/oauth/{provider}/callback", h.oauthCallback)
+
+		// Authenticated
+		api.Group(func(pr chi.Router) {
+			pr.Use(security.Authenticate(clients.User))
+
+			// Allowed even while a password change is pending
+			pr.Get("/me", h.me)
+			pr.Post("/me/password", h.changePassword)
+
+			pr.Group(func(ok chi.Router) {
+				ok.Use(security.RequirePasswordChanged)
+
+				ok.Get("/hello", h.hello)
+
+				ok.With(security.RequirePermission(security.PermUserList)).Get("/users", h.listUsers)
+				ok.Get("/users/{id}", h.getUser) // user_svc allows self, or user:read for others
+				ok.With(security.RequirePermission(security.PermUserDelete)).Delete("/users/{id}", h.deleteUser)
+
+				ok.With(security.RequirePermission(security.PermRoleRead)).Get("/roles", h.listRoles)
+				ok.With(security.RequirePermission(security.PermRoleManage)).Post("/roles", h.createRole)
+				ok.With(security.RequirePermission(security.PermRoleAssign)).Put("/users/{id}/roles/{role}", h.assignRole)
+				ok.With(security.RequirePermission(security.PermRoleAssign)).Delete("/users/{id}/roles/{role}", h.revokeRole)
+			})
+		})
+	})
+	return r
+}
+
+// ctx returns a request context with a timeout and the caller's token attached for the backend.
+func (h *handler) ctx(r *http.Request) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(r.Context(), backendTimeout)
+	return security.WithOutgoingToken(ctx), cancel
+}
+
+func decode(w http.ResponseWriter, r *http.Request, v any) bool {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(v); err != nil {
+		utils.JSON(w, http.StatusBadRequest, utils.Response{Code: http.StatusBadRequest, Message: "invalid request body"})
+		return false
+	}
+	return true
+}
+
+func respond(w http.ResponseWriter, code int, message string, data any, err error) {
+	if err != nil {
+		utils.Error(w, err)
+		return
+	}
+	utils.JSON(w, code, utils.Response{Code: code, Message: message, Data: data})
+}
+
+func bad(w http.ResponseWriter, msg string) {
+	utils.JSON(w, http.StatusBadRequest, utils.Response{Code: http.StatusBadRequest, Message: msg})
+}
+
+// ---------------------------------------------------------------- auth
+
+func (h *handler) register(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		Name     string `json:"name"`
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}
+	if !decode(w, r, &b) {
+		return
+	}
+	ctx, cancel := h.ctx(r)
+	defer cancel()
+	res, err := h.clients.User.Register(ctx, &userv1.RegisterRequest{Name: b.Name, Email: b.Email, Password: b.Password})
+	respond(w, http.StatusCreated, "created", res, err)
+}
+
+func (h *handler) login(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}
+	if !decode(w, r, &b) {
+		return
+	}
+	ctx, cancel := h.ctx(r)
+	defer cancel()
+	res, err := h.clients.User.Login(ctx, &userv1.LoginRequest{Email: b.Email, Password: b.Password})
+	respond(w, http.StatusOK, "ok", res, err)
+}
+
+func (h *handler) refresh(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		RefreshToken string `json:"refresh_token"`
+	}
+	if !decode(w, r, &b) {
+		return
+	}
+	ctx, cancel := h.ctx(r)
+	defer cancel()
+	res, err := h.clients.User.RefreshToken(ctx, &userv1.RefreshTokenRequest{RefreshToken: b.RefreshToken})
+	respond(w, http.StatusOK, "ok", res, err)
+}
+
+func (h *handler) logout(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		RefreshToken string `json:"refresh_token"`
+	}
+	if !decode(w, r, &b) {
+		return
+	}
+	ctx, cancel := h.ctx(r)
+	defer cancel()
+	_, err := h.clients.User.Logout(ctx, &userv1.LogoutRequest{RefreshToken: b.RefreshToken})
+	respond(w, http.StatusOK, "logged out", nil, err)
+}
+
+// oauthStart sends the browser to the provider. The signed state is also stored in a cookie
+// so the callback can prove it comes from the browser that started the login.
+func (h *handler) oauthStart(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := h.ctx(r)
+	defer cancel()
+	res, err := h.clients.User.OAuthStart(ctx, &userv1.OAuthStartRequest{Provider: chi.URLParam(r, "provider")})
+	if err != nil {
+		utils.Error(w, err)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     stateCookie,
+		Value:    res.GetState(),
+		Path:     oauthPath,
+		MaxAge:   600,
+		HttpOnly: true,
+		Secure:   r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
+		SameSite: http.SameSiteLaxMode, // Lax: the provider redirects back with a top-level GET
+	})
+	http.Redirect(w, r, res.GetAuthorizationUrl(), http.StatusFound)
+}
+
+func (h *handler) oauthCallback(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	if q.Get("error") != "" {
+		bad(w, "login was cancelled or denied by the provider")
+		return
+	}
+	state := q.Get("state")
+	cookie, err := r.Cookie(stateCookie)
+	if err != nil || state == "" || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(state)) != 1 {
+		bad(w, "invalid oauth state")
+		return
+	}
+	http.SetCookie(w, &http.Cookie{Name: stateCookie, Value: "", Path: oauthPath, MaxAge: -1, HttpOnly: true})
+
+	ctx, cancel := h.ctx(r)
+	defer cancel()
+	res, err := h.clients.User.OAuthCallback(ctx, &userv1.OAuthCallbackRequest{
+		Provider: chi.URLParam(r, "provider"), Code: q.Get("code"), State: state,
+	})
+	respond(w, http.StatusOK, "ok", res, err)
+}
+
+// ---------------------------------------------------------------- me
+
+func (h *handler) me(w http.ResponseWriter, r *http.Request) {
+	p, _ := security.PrincipalFrom(r.Context())
+	ctx, cancel := h.ctx(r)
+	defer cancel()
+	res, err := h.clients.User.GetUser(ctx, &userv1.GetUserRequest{Id: p.UserID})
+	respond(w, http.StatusOK, "ok", map[string]any{
+		"user": res, "permissions": p.Permissions, "must_change_password": p.MustChangePassword,
+	}, err)
+}
+
+func (h *handler) changePassword(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
+	}
+	if !decode(w, r, &b) {
+		return
+	}
+	ctx, cancel := h.ctx(r)
+	defer cancel()
+	res, err := h.clients.User.ChangePassword(ctx, &userv1.ChangePasswordRequest{
+		CurrentPassword: b.CurrentPassword, NewPassword: b.NewPassword,
+	})
+	respond(w, http.StatusOK, "password changed; use the new tokens", res, err)
+}
+
+// ---------------------------------------------------------------- hello, users, roles
+
+func (h *handler) hello(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := h.ctx(r)
+	defer cancel()
+	res, err := h.clients.Hello.SayHello(ctx, &hellov1.SayHelloRequest{Name: r.URL.Query().Get("name")})
+	respond(w, http.StatusOK, "ok", res, err)
+}
+
+func (h *handler) getUser(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := h.ctx(r)
+	defer cancel()
+	res, err := h.clients.User.GetUser(ctx, &userv1.GetUserRequest{Id: chi.URLParam(r, "id")})
+	respond(w, http.StatusOK, "ok", res, err)
+}
+
+func (h *handler) listUsers(w http.ResponseWriter, r *http.Request) {
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	ctx, cancel := h.ctx(r)
+	defer cancel()
+	res, err := h.clients.User.ListUsers(ctx, &userv1.ListUsersRequest{Limit: int32(limit), Offset: int32(offset)})
+	respond(w, http.StatusOK, "ok", res.GetUsers(), err)
+}
+
+func (h *handler) deleteUser(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := h.ctx(r)
+	defer cancel()
+	_, err := h.clients.User.DeleteUser(ctx, &userv1.DeleteUserRequest{Id: chi.URLParam(r, "id")})
+	respond(w, http.StatusOK, "user deleted", nil, err)
+}
+
+func (h *handler) listRoles(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := h.ctx(r)
+	defer cancel()
+	res, err := h.clients.User.ListRoles(ctx, &userv1.ListRolesRequest{})
+	respond(w, http.StatusOK, "ok", res.GetRoles(), err)
+}
+
+func (h *handler) createRole(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		Name        string   `json:"name"`
+		Description string   `json:"description"`
+		Permissions []string `json:"permissions"`
+	}
+	if !decode(w, r, &b) {
+		return
+	}
+	ctx, cancel := h.ctx(r)
+	defer cancel()
+	res, err := h.clients.User.CreateRole(ctx, &userv1.CreateRoleRequest{Name: b.Name, Description: b.Description, Permissions: b.Permissions})
+	respond(w, http.StatusCreated, "created", res, err)
+}
+
+func (h *handler) assignRole(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := h.ctx(r)
+	defer cancel()
+	_, err := h.clients.User.AssignRole(ctx, &userv1.RoleAssignmentRequest{UserId: chi.URLParam(r, "id"), Role: chi.URLParam(r, "role")})
+	respond(w, http.StatusOK, "role assigned", nil, err)
+}
+
+func (h *handler) revokeRole(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := h.ctx(r)
+	defer cancel()
+	_, err := h.clients.User.RevokeRole(ctx, &userv1.RoleAssignmentRequest{UserId: chi.URLParam(r, "id"), Role: chi.URLParam(r, "role")})
+	respond(w, http.StatusOK, "role revoked", nil, err)
+}

@@ -1,0 +1,8 @@
+package {{pkg .L.Dto}}
+
+// Response is the standard JSON envelope for REST responses.
+type Response struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+	Data    any    `json:"data,omitempty"`
+}

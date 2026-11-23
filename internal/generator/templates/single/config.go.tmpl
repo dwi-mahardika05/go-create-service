@@ -1,0 +1,104 @@
+package {{pkg .L.Config}}
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"time"
+
+	"github.com/joho/godotenv"
+)
+
+// Config is read from environment variables (a .env file is loaded if present).
+type Config struct {
+	AppName string
+	// ShutdownTimeout bounds graceful shutdown; ShutdownDrain is the wait between
+	// "not ready" and closing listeners so load balancers can drain traffic.
+	ShutdownTimeout time.Duration
+	ShutdownDrain   time.Duration
+{{- if .HTTP}}
+	HTTPPort string
+{{- end}}
+{{- if .GRPC}}
+	GRPCPort string
+{{- end}}
+{{- if .DB}}
+	DatabaseURL string
+{{- end}}
+{{- if and .DB (ne .DB "mongodb")}}
+	DatabaseReadURL string // optional read replica; empty means reads use DatabaseURL
+{{- end}}
+{{- if eq .DB "mongodb"}}
+	DatabaseName string
+{{- end}}
+{{- if .Redis}}
+	RedisAddr     string
+	RedisPassword string
+	RedisDB       int
+{{- end}}
+}
+
+func Load() (*Config, error) {
+	_ = godotenv.Load()
+	timeout, err := getenvDuration("SHUTDOWN_TIMEOUT", 15*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	drain, err := getenvDuration("SHUTDOWN_DRAIN", 0)
+	if err != nil {
+		return nil, err
+	}
+	return &Config{
+		AppName:         getenv("APP_NAME", "{{.Name}}"),
+		ShutdownTimeout: timeout,
+		ShutdownDrain:   drain,
+{{- if .HTTP}}
+		HTTPPort: getenv("HTTP_PORT", "8080"),
+{{- end}}
+{{- if .GRPC}}
+		GRPCPort: getenv("GRPC_PORT", "9090"),
+{{- end}}
+{{- if eq .DB "postgres"}}
+		DatabaseURL: getenv("DATABASE_URL", "postgres://postgres:postgres@localhost:5432/{{.DBName}}?sslmode=disable"),
+{{- else if eq .DB "mysql"}}
+		DatabaseURL: getenv("DATABASE_URL", "root:root@tcp(localhost:3306)/{{.DBName}}?parseTime=true"),
+{{- else if eq .DB "mongodb"}}
+		DatabaseURL:  getenv("DATABASE_URL", "mongodb://localhost:27017"),
+		DatabaseName: getenv("DATABASE_NAME", "{{.DBName}}"),
+{{- end}}
+{{- if and .DB (ne .DB "mongodb")}}
+		DatabaseReadURL: os.Getenv("DATABASE_READ_URL"),
+{{- end}}
+{{- if .Redis}}
+		RedisAddr:     getenv("REDIS_ADDR", "localhost:6379"),
+		RedisPassword: getenv("REDIS_PASSWORD", ""),
+		RedisDB:       getenvInt("REDIS_DB", 0),
+{{- end}}
+	}, nil
+}
+
+func getenv(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func getenvInt(key string, def int) int {
+	if v, err := strconv.Atoi(os.Getenv(key)); err == nil {
+		return v
+	}
+	return def
+}
+
+func getenvDuration(key string, def time.Duration) (time.Duration, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return def, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("%s must be a duration such as 15s or 1m", key)
+	}
+	return d, nil
+}

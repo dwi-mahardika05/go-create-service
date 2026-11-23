@@ -1,0 +1,429 @@
+package repository
+
+import (
+	"context"
+	"errors"
+	"sort"
+	"strings"
+	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
+
+	"{{.ModulePath}}/user_svc/domain"
+)
+
+// Mongo implements core.Store on MongoDB. The collections, unique indexes and seed data are
+// created by the migration scripts in db/migrations. A user's role names are embedded in the
+// user document; a role embeds the permission codes it grants.
+//
+// Reads that can tolerate replica lag use the reader database; writes and reads that must see
+// fresh data (login, token lookups, role assignment) use the writer.
+type Mongo struct {
+	reader *mongo.Database
+	writer *mongo.Database
+}
+
+func NewMongo(reader, writer *mongo.Database) *Mongo { return &Mongo{reader: reader, writer: writer} }
+
+type userDoc struct {
+	ID                  string     `bson:"_id"`
+	Email               string     `bson:"email"`
+	EmailVerifiedAt     *time.Time `bson:"email_verified_at"`
+	Name                string     `bson:"name"`
+	PasswordHash        *string    `bson:"password_hash"`
+	Status              string     `bson:"status"`
+	MustChangePassword  bool       `bson:"must_change_password"`
+	FailedLoginAttempts int        `bson:"failed_login_attempts"`
+	LockedUntil         *time.Time `bson:"locked_until"`
+	LastLoginAt         *time.Time `bson:"last_login_at"`
+	PasswordChangedAt   *time.Time `bson:"password_changed_at"`
+	Roles               []string   `bson:"roles"`
+	CreatedAt           time.Time  `bson:"created_at"`
+	UpdatedAt           time.Time  `bson:"updated_at"`
+	DeletedAt           *time.Time `bson:"deleted_at"`
+	CreatedBy           *string    `bson:"created_by"`
+	DeletedBy           *string    `bson:"deleted_by"`
+}
+
+func (d userDoc) user() domain.User {
+	u := domain.User{
+		ID: d.ID, Email: d.Email, EmailVerifiedAt: d.EmailVerifiedAt, Name: d.Name, Status: d.Status,
+		MustChangePassword: d.MustChangePassword, FailedLoginAttempts: d.FailedLoginAttempts,
+		LockedUntil: d.LockedUntil, LastLoginAt: d.LastLoginAt, PasswordChangedAt: d.PasswordChangedAt,
+		CreatedAt: d.CreatedAt, UpdatedAt: d.UpdatedAt,
+	}
+	if d.PasswordHash != nil {
+		u.PasswordHash = *d.PasswordHash
+	}
+	return u
+}
+
+type roleDoc struct {
+	ID          string     `bson:"_id"`
+	Name        string     `bson:"name"`
+	Description string     `bson:"description"`
+	IsSystem    bool       `bson:"is_system"`
+	Permissions []string   `bson:"permissions"`
+	CreatedAt   time.Time  `bson:"created_at"`
+	UpdatedAt   time.Time  `bson:"updated_at"`
+	DeletedAt   *time.Time `bson:"deleted_at"`
+	CreatedBy   *string    `bson:"created_by"`
+}
+
+func (d roleDoc) role() domain.Role {
+	return domain.Role{ID: d.ID, Name: d.Name, Description: d.Description, IsSystem: d.IsSystem, Permissions: d.Permissions}
+}
+
+type tokenDoc struct {
+	ID        string     `bson:"_id"`
+	UserID    string     `bson:"user_id"`
+	TokenHash string     `bson:"token_hash"`
+	ExpiresAt time.Time  `bson:"expires_at"`
+	RevokedAt *time.Time `bson:"revoked_at"`
+	CreatedAt time.Time  `bson:"created_at"`
+	UpdatedAt time.Time  `bson:"updated_at"`
+}
+
+type providerDoc struct {
+	ID          string   `bson:"_id"`
+	Code        string   `bson:"code"`
+	Name        string   `bson:"name"`
+	AuthURL     string   `bson:"auth_url"`
+	TokenURL    string   `bson:"token_url"`
+	UserInfoURL string   `bson:"userinfo_url"`
+	Scopes      string   `bson:"scopes"`
+	Enabled     bool     `bson:"enabled"`
+}
+
+type identityDoc struct {
+	ID             string     `bson:"_id"`
+	UserID         string     `bson:"user_id"`
+	ProviderID     string     `bson:"provider_id"`
+	ProviderUserID string     `bson:"provider_user_id"`
+	Email          *string    `bson:"email"`
+	CreatedAt      time.Time  `bson:"created_at"`
+	UpdatedAt      time.Time  `bson:"updated_at"`
+	DeletedAt      *time.Time `bson:"deleted_at"`
+}
+
+type auditDoc struct {
+	ActorID    *string        `bson:"actor_id"`
+	Action     string         `bson:"action"`
+	EntityType string         `bson:"entity_type"`
+	EntityID   *string        `bson:"entity_id"`
+	Metadata   map[string]any `bson:"metadata"`
+	CreatedAt  time.Time      `bson:"created_at"`
+}
+
+func ptr(v string) *string {
+	if v == "" {
+		return nil
+	}
+	return &v
+}
+
+func now() time.Time { return time.Now().UTC() }
+
+func (m *Mongo) userDoc(ctx context.Context, db *mongo.Database, filter bson.M) (userDoc, error) {
+	filter["deleted_at"] = nil
+	var d userDoc
+	err := db.Collection("users").FindOne(ctx, filter).Decode(&d)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return userDoc{}, domain.ErrNotFound
+	}
+	return d, err
+}
+
+// matched reports domain.ErrNotFound when an update matched no document.
+func matched(res *mongo.UpdateResult, err error) error {
+	if err != nil {
+		return err
+	}
+	if res.MatchedCount == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------- users
+
+func (m *Mongo) CreateUser(ctx context.Context, u domain.User) (domain.User, error) {
+	t := now()
+	_, err := m.writer.Collection("users").InsertOne(ctx, userDoc{
+		ID: u.ID, Email: u.Email, EmailVerifiedAt: u.EmailVerifiedAt, Name: u.Name, PasswordHash: ptr(u.PasswordHash),
+		Status: u.Status, MustChangePassword: u.MustChangePassword, Roles: []string{}, CreatedAt: t, UpdatedAt: t,
+	})
+	if err != nil {
+		if mongo.IsDuplicateKeyError(err) {
+			return domain.User{}, domain.ErrEmailTaken
+		}
+		return domain.User{}, err
+	}
+	u.CreatedAt, u.UpdatedAt = t, t
+	return u, nil
+}
+
+// UserByEmail reads from the primary: it runs at login, right after registration.
+func (m *Mongo) UserByEmail(ctx context.Context, email string) (domain.User, error) {
+	d, err := m.userDoc(ctx, m.writer, bson.M{"email": email})
+	return d.user(), err
+}
+
+func (m *Mongo) UserByID(ctx context.Context, id string) (domain.User, error) {
+	d, err := m.userDoc(ctx, m.reader, bson.M{"_id": id})
+	return d.user(), err
+}
+
+func (m *Mongo) ListUsers(ctx context.Context, limit, offset int) ([]domain.User, error) {
+	opts := options.Find().
+		SetSort(bson.D{bson.E{Key: "created_at", Value: 1}, bson.E{Key: "_id", Value: 1}}).
+		SetLimit(int64(limit)).
+		SetSkip(int64(offset))
+	cur, err := m.reader.Collection("users").Find(ctx, bson.M{"deleted_at": nil}, opts)
+	if err != nil {
+		return nil, err
+	}
+	var docs []userDoc
+	if err := cur.All(ctx, &docs); err != nil {
+		return nil, err
+	}
+	out := make([]domain.User, 0, len(docs))
+	for _, d := range docs {
+		out = append(out, d.user())
+	}
+	return out, nil
+}
+
+func (m *Mongo) SoftDeleteUser(ctx context.Context, id, actorID string) error {
+	return matched(m.writer.Collection("users").UpdateOne(ctx,
+		bson.M{"_id": id, "deleted_at": nil},
+		bson.M{"$set": bson.M{"deleted_at": now(), "deleted_by": ptr(actorID)}}))
+}
+
+func (m *Mongo) SetPassword(ctx context.Context, userID, hash string, mustChange bool) error {
+	t := now()
+	return matched(m.writer.Collection("users").UpdateOne(ctx,
+		bson.M{"_id": userID, "deleted_at": nil},
+		bson.M{"$set": bson.M{
+			"password_hash": ptr(hash), "must_change_password": mustChange, "password_changed_at": t, "updated_at": t,
+		}}))
+}
+
+func (m *Mongo) MarkEmailVerified(ctx context.Context, userID string) error {
+	t := now()
+	_, err := m.writer.Collection("users").UpdateOne(ctx,
+		bson.M{"_id": userID, "email_verified_at": nil},
+		bson.M{"$set": bson.M{"email_verified_at": t, "updated_at": t}})
+	return err
+}
+
+func (m *Mongo) RecordLoginSuccess(ctx context.Context, userID string) error {
+	t := now()
+	_, err := m.writer.Collection("users").UpdateOne(ctx, bson.M{"_id": userID},
+		bson.M{"$set": bson.M{"failed_login_attempts": 0, "locked_until": nil, "last_login_at": t, "updated_at": t}})
+	return err
+}
+
+func (m *Mongo) RecordLoginFailure(ctx context.Context, userID string, maxAttempts int, lockFor time.Duration) error {
+	users := m.writer.Collection("users")
+	var d userDoc
+	err := users.FindOneAndUpdate(ctx, bson.M{"_id": userID},
+		bson.M{"$inc": bson.M{"failed_login_attempts": 1}},
+		options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&d)
+	if err != nil {
+		return err
+	}
+	if d.FailedLoginAttempts >= maxAttempts {
+		_, err = users.UpdateOne(ctx, bson.M{"_id": userID},
+			bson.M{"$set": bson.M{"failed_login_attempts": 0, "locked_until": now().Add(lockFor)}})
+	}
+	return err
+}
+
+// ---------------------------------------------------------------- roles
+
+func (m *Mongo) UserRoles(ctx context.Context, userID string) ([]string, error) {
+	d, err := m.userDoc(ctx, m.reader, bson.M{"_id": userID})
+	if err != nil {
+		return nil, err
+	}
+	names := append([]string{}, d.Roles...)
+	sort.Strings(names)
+	return names, nil
+}
+
+func (m *Mongo) UserPermissions(ctx context.Context, userID string) ([]string, error) {
+	d, err := m.userDoc(ctx, m.reader, bson.M{"_id": userID})
+	if err != nil {
+		return nil, err
+	}
+	if len(d.Roles) == 0 {
+		return []string{}, nil
+	}
+	cur, err := m.reader.Collection("roles").Find(ctx, bson.M{"name": bson.M{"$in": d.Roles}, "deleted_at": nil})
+	if err != nil {
+		return nil, err
+	}
+	var docs []roleDoc
+	if err := cur.All(ctx, &docs); err != nil {
+		return nil, err
+	}
+	set := map[string]struct{}{}
+	for _, r := range docs {
+		for _, p := range r.Permissions {
+			set[p] = struct{}{}
+		}
+	}
+	perms := make([]string, 0, len(set))
+	for p := range set {
+		perms = append(perms, p)
+	}
+	sort.Strings(perms)
+	return perms, nil
+}
+
+func (m *Mongo) CreateRole(ctx context.Context, r domain.Role, actorID string) (domain.Role, error) {
+	t := now()
+	perms := append([]string{}, r.Permissions...)
+	_, err := m.writer.Collection("roles").InsertOne(ctx, roleDoc{
+		ID: r.ID, Name: r.Name, Description: r.Description, Permissions: perms,
+		CreatedAt: t, UpdatedAt: t, CreatedBy: ptr(actorID),
+	})
+	if err != nil {
+		if mongo.IsDuplicateKeyError(err) {
+			return domain.Role{}, domain.ErrRoleExists
+		}
+		return domain.Role{}, err
+	}
+	r.Permissions = perms
+	return r, nil
+}
+
+func (m *Mongo) roleByName(ctx context.Context, db *mongo.Database, name string) (domain.Role, error) {
+	var d roleDoc
+	err := db.Collection("roles").FindOne(ctx, bson.M{"name": name, "deleted_at": nil}).Decode(&d)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return domain.Role{}, domain.ErrNotFound
+	}
+	sort.Strings(d.Permissions)
+	return d.role(), err
+}
+
+func (m *Mongo) RoleByName(ctx context.Context, name string) (domain.Role, error) {
+	return m.roleByName(ctx, m.reader, name)
+}
+
+func (m *Mongo) ListRoles(ctx context.Context) ([]domain.Role, error) {
+	cur, err := m.reader.Collection("roles").Find(ctx, bson.M{"deleted_at": nil},
+		options.Find().SetSort(bson.D{bson.E{Key: "name", Value: 1}}))
+	if err != nil {
+		return nil, err
+	}
+	var docs []roleDoc
+	if err := cur.All(ctx, &docs); err != nil {
+		return nil, err
+	}
+	out := make([]domain.Role, 0, len(docs))
+	for _, d := range docs {
+		sort.Strings(d.Permissions)
+		out = append(out, d.role())
+	}
+	return out, nil
+}
+
+func (m *Mongo) AssignRole(ctx context.Context, userID, roleName, actorID string) error {
+	if _, err := m.roleByName(ctx, m.writer, roleName); err != nil {
+		return err
+	}
+	return matched(m.writer.Collection("users").UpdateOne(ctx,
+		bson.M{"_id": userID, "deleted_at": nil},
+		bson.M{"$addToSet": bson.M{"roles": roleName}, "$set": bson.M{"updated_at": now()}}))
+}
+
+func (m *Mongo) RevokeRole(ctx context.Context, userID, roleName string) error {
+	_, err := m.writer.Collection("users").UpdateOne(ctx, bson.M{"_id": userID},
+		bson.M{"$pull": bson.M{"roles": roleName}, "$set": bson.M{"updated_at": now()}})
+	return err
+}
+
+// ---------------------------------------------------------------- sessions
+
+func (m *Mongo) SaveRefreshToken(ctx context.Context, t domain.RefreshToken) error {
+	n := now()
+	_, err := m.writer.Collection("refresh_tokens").InsertOne(ctx, tokenDoc{
+		ID: t.ID, UserID: t.UserID, TokenHash: t.TokenHash, ExpiresAt: t.ExpiresAt.UTC(), CreatedAt: n, UpdatedAt: n,
+	})
+	return err
+}
+
+func (m *Mongo) RefreshTokenByHash(ctx context.Context, hash string) (domain.RefreshToken, error) {
+	var d tokenDoc
+	err := m.writer.Collection("refresh_tokens").FindOne(ctx, bson.M{"token_hash": hash}).Decode(&d)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return domain.RefreshToken{}, domain.ErrNotFound
+	}
+	return domain.RefreshToken{ID: d.ID, UserID: d.UserID, TokenHash: d.TokenHash, ExpiresAt: d.ExpiresAt, RevokedAt: d.RevokedAt}, err
+}
+
+func (m *Mongo) RevokeRefreshToken(ctx context.Context, hash string) error {
+	t := now()
+	_, err := m.writer.Collection("refresh_tokens").UpdateOne(ctx,
+		bson.M{"token_hash": hash, "revoked_at": nil}, bson.M{"$set": bson.M{"revoked_at": t, "updated_at": t}})
+	return err
+}
+
+func (m *Mongo) RevokeUserRefreshTokens(ctx context.Context, userID string) error {
+	t := now()
+	_, err := m.writer.Collection("refresh_tokens").UpdateMany(ctx,
+		bson.M{"user_id": userID, "revoked_at": nil}, bson.M{"$set": bson.M{"revoked_at": t, "updated_at": t}})
+	return err
+}
+
+// ---------------------------------------------------------------- oauth
+
+func (m *Mongo) ProviderByCode(ctx context.Context, code string) (domain.OAuthProvider, error) {
+	var d providerDoc
+	err := m.reader.Collection("oauth_providers").FindOne(ctx, bson.M{"code": code, "deleted_at": nil}).Decode(&d)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return domain.OAuthProvider{}, domain.ErrNotFound
+	}
+	return domain.OAuthProvider{
+		ID: d.ID, Code: d.Code, Name: d.Name, AuthURL: d.AuthURL, TokenURL: d.TokenURL,
+		UserInfoURL: d.UserInfoURL, Scopes: strings.Fields(d.Scopes), Enabled: d.Enabled,
+	}, err
+}
+
+func (m *Mongo) IdentityByProviderUser(ctx context.Context, providerID, providerUserID string) (domain.Identity, error) {
+	var d identityDoc
+	err := m.writer.Collection("user_identities").FindOne(ctx,
+		bson.M{"provider_id": providerID, "provider_user_id": providerUserID, "deleted_at": nil}).Decode(&d)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return domain.Identity{}, domain.ErrNotFound
+	}
+	i := domain.Identity{ID: d.ID, UserID: d.UserID, ProviderID: d.ProviderID, ProviderUserID: d.ProviderUserID}
+	if d.Email != nil {
+		i.Email = *d.Email
+	}
+	return i, err
+}
+
+func (m *Mongo) CreateIdentity(ctx context.Context, i domain.Identity) error {
+	t := now()
+	_, err := m.writer.Collection("user_identities").InsertOne(ctx, identityDoc{
+		ID: i.ID, UserID: i.UserID, ProviderID: i.ProviderID, ProviderUserID: i.ProviderUserID,
+		Email: ptr(i.Email), CreatedAt: t, UpdatedAt: t,
+	})
+	return err
+}
+
+// ---------------------------------------------------------------- audit
+
+func (m *Mongo) RecordAudit(ctx context.Context, e domain.AuditEntry) error {
+	_, err := m.writer.Collection("audit_logs").InsertOne(ctx, auditDoc{
+		ActorID: ptr(e.ActorID), Action: e.Action, EntityType: e.EntityType, EntityID: ptr(e.EntityID),
+		Metadata: e.Metadata, CreatedAt: now(),
+	})
+	return err
+}

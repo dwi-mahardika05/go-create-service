@@ -1,0 +1,377 @@
+package repository
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"{{.ModulePath}}/user_svc/domain"
+)
+
+// SQL implements core.Store on PostgreSQL or MySQL.
+//
+// Reads that can tolerate replica lag use reader; everything that writes, and reads that must
+// see fresh data (login, token lookups, role assignment), use writer. Without a replica both
+// are the same pool. Queries use "?" placeholders and are rewritten to $1, $2, ... for PostgreSQL.
+type SQL struct {
+	reader   *sql.DB
+	writer   *sql.DB
+	postgres bool
+}
+
+func NewSQL(reader, writer *sql.DB, dialect string) *SQL {
+	return &SQL{reader: reader, writer: writer, postgres: dialect == "postgres"}
+}
+
+func (s *SQL) q(query string) string {
+	if !s.postgres {
+		return query
+	}
+	var b strings.Builder
+	n := 0
+	for _, r := range query {
+		if r == '?' {
+			n++
+			fmt.Fprintf(&b, "$%d", n)
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func isDuplicate(err error) bool {
+	m := strings.ToLower(err.Error())
+	return strings.Contains(m, "duplicate") || strings.Contains(m, "unique constraint")
+}
+
+// nullable turns "" into NULL.
+func nullable(v string) any {
+	if v == "" {
+		return nil
+	}
+	return v
+}
+
+func (s *SQL) strings(ctx context.Context, db *sql.DB, query string, args ...any) ([]string, error) {
+	rows, err := db.QueryContext(ctx, s.q(query), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+// affected reports domain.ErrNotFound when an UPDATE matched nothing.
+func affected(res sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------- users
+
+const userCols = `id, email, email_verified_at, name, password_hash, status, must_change_password,
+	failed_login_attempts, locked_until, last_login_at, password_changed_at, created_at, updated_at`
+
+type scanner interface{ Scan(dest ...any) error }
+
+func scanUser(row scanner) (domain.User, error) {
+	var u domain.User
+	var hash sql.NullString
+	err := row.Scan(&u.ID, &u.Email, &u.EmailVerifiedAt, &u.Name, &hash, &u.Status, &u.MustChangePassword,
+		&u.FailedLoginAttempts, &u.LockedUntil, &u.LastLoginAt, &u.PasswordChangedAt, &u.CreatedAt, &u.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.User{}, domain.ErrNotFound
+	}
+	u.PasswordHash = hash.String
+	return u, err
+}
+
+func (s *SQL) CreateUser(ctx context.Context, u domain.User) (domain.User, error) {
+	now := time.Now().UTC()
+	_, err := s.writer.ExecContext(ctx, s.q(`INSERT INTO users
+		(id, email, email_verified_at, name, password_hash, status, must_change_password, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+		u.ID, u.Email, u.EmailVerifiedAt, u.Name, nullable(u.PasswordHash), u.Status, u.MustChangePassword, now, now)
+	if err != nil {
+		if isDuplicate(err) {
+			return domain.User{}, domain.ErrEmailTaken
+		}
+		return domain.User{}, err
+	}
+	u.CreatedAt, u.UpdatedAt = now, now
+	return u, nil
+}
+
+// UserByEmail reads from the primary: it runs at login, right after registration.
+func (s *SQL) UserByEmail(ctx context.Context, email string) (domain.User, error) {
+	return scanUser(s.writer.QueryRowContext(ctx,
+		s.q(`SELECT `+userCols+` FROM users WHERE email = ? AND deleted_at IS NULL`), email))
+}
+
+func (s *SQL) UserByID(ctx context.Context, id string) (domain.User, error) {
+	return scanUser(s.reader.QueryRowContext(ctx,
+		s.q(`SELECT `+userCols+` FROM users WHERE id = ? AND deleted_at IS NULL`), id))
+}
+
+func (s *SQL) ListUsers(ctx context.Context, limit, offset int) ([]domain.User, error) {
+	rows, err := s.reader.QueryContext(ctx,
+		s.q(`SELECT `+userCols+` FROM users WHERE deleted_at IS NULL ORDER BY created_at, id LIMIT ? OFFSET ?`), limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []domain.User{}
+	for rows.Next() {
+		u, err := scanUser(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQL) SoftDeleteUser(ctx context.Context, id, actorID string) error {
+	return affected(s.writer.ExecContext(ctx,
+		s.q(`UPDATE users SET deleted_at = ?, deleted_by = ? WHERE id = ? AND deleted_at IS NULL`),
+		time.Now().UTC(), nullable(actorID), id))
+}
+
+func (s *SQL) SetPassword(ctx context.Context, userID, hash string, mustChange bool) error {
+	return affected(s.writer.ExecContext(ctx,
+		s.q(`UPDATE users SET password_hash = ?, must_change_password = ?, password_changed_at = ?
+			WHERE id = ? AND deleted_at IS NULL`),
+		nullable(hash), mustChange, time.Now().UTC(), userID))
+}
+
+func (s *SQL) MarkEmailVerified(ctx context.Context, userID string) error {
+	_, err := s.writer.ExecContext(ctx,
+		s.q(`UPDATE users SET email_verified_at = ? WHERE id = ? AND email_verified_at IS NULL`), time.Now().UTC(), userID)
+	return err
+}
+
+func (s *SQL) RecordLoginSuccess(ctx context.Context, userID string) error {
+	_, err := s.writer.ExecContext(ctx,
+		s.q(`UPDATE users SET failed_login_attempts = 0, locked_until = NULL, last_login_at = ? WHERE id = ?`),
+		time.Now().UTC(), userID)
+	return err
+}
+
+func (s *SQL) RecordLoginFailure(ctx context.Context, userID string, maxAttempts int, lockFor time.Duration) error {
+	_, err := s.writer.ExecContext(ctx, s.q(`UPDATE users SET
+			failed_login_attempts = CASE WHEN failed_login_attempts + 1 >= ? THEN 0 ELSE failed_login_attempts + 1 END,
+			locked_until = CASE WHEN failed_login_attempts + 1 >= ? THEN ? ELSE locked_until END
+		WHERE id = ?`),
+		maxAttempts, maxAttempts, time.Now().UTC().Add(lockFor), userID)
+	return err
+}
+
+// ---------------------------------------------------------------- roles
+
+func (s *SQL) UserRoles(ctx context.Context, userID string) ([]string, error) {
+	return s.strings(ctx, s.reader, `SELECT r.name FROM roles r
+		JOIN user_roles ur ON ur.role_id = r.id
+		WHERE ur.user_id = ? AND r.deleted_at IS NULL ORDER BY r.name`, userID)
+}
+
+func (s *SQL) UserPermissions(ctx context.Context, userID string) ([]string, error) {
+	return s.strings(ctx, s.reader, `SELECT DISTINCT p.code FROM permissions p
+		JOIN role_permissions rp ON rp.permission_id = p.id
+		JOIN user_roles ur ON ur.role_id = rp.role_id
+		JOIN roles r ON r.id = ur.role_id
+		WHERE ur.user_id = ? AND p.deleted_at IS NULL AND r.deleted_at IS NULL ORDER BY p.code`, userID)
+}
+
+func (s *SQL) CreateRole(ctx context.Context, r domain.Role, actorID string) (domain.Role, error) {
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.Role{}, err
+	}
+	defer tx.Rollback()
+
+	now := time.Now().UTC()
+	_, err = tx.ExecContext(ctx, s.q(`INSERT INTO roles (id, name, description, is_system, created_at, updated_at, created_by)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`), r.ID, r.Name, r.Description, false, now, now, nullable(actorID))
+	if err != nil {
+		if isDuplicate(err) {
+			return domain.Role{}, domain.ErrRoleExists
+		}
+		return domain.Role{}, err
+	}
+	for _, code := range r.Permissions {
+		_, err = tx.ExecContext(ctx, s.q(`INSERT INTO role_permissions (role_id, permission_id, created_at, created_by)
+			SELECT ?, id, ?, ? FROM permissions WHERE code = ? AND deleted_at IS NULL`),
+			r.ID, now, nullable(actorID), code)
+		if err != nil {
+			return domain.Role{}, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return domain.Role{}, err
+	}
+	return r, nil
+}
+
+func (s *SQL) roleByName(ctx context.Context, db *sql.DB, name string) (domain.Role, error) {
+	var r domain.Role
+	err := db.QueryRowContext(ctx,
+		s.q(`SELECT id, name, description, is_system FROM roles WHERE name = ? AND deleted_at IS NULL`), name).
+		Scan(&r.ID, &r.Name, &r.Description, &r.IsSystem)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.Role{}, domain.ErrNotFound
+	}
+	if err != nil {
+		return domain.Role{}, err
+	}
+	r.Permissions, err = s.strings(ctx, db, `SELECT p.code FROM permissions p
+		JOIN role_permissions rp ON rp.permission_id = p.id
+		WHERE rp.role_id = ? AND p.deleted_at IS NULL ORDER BY p.code`, r.ID)
+	return r, err
+}
+
+func (s *SQL) RoleByName(ctx context.Context, name string) (domain.Role, error) {
+	return s.roleByName(ctx, s.reader, name)
+}
+
+func (s *SQL) ListRoles(ctx context.Context) ([]domain.Role, error) {
+	names, err := s.strings(ctx, s.reader, `SELECT name FROM roles WHERE deleted_at IS NULL ORDER BY name`)
+	if err != nil {
+		return nil, err
+	}
+	roles := make([]domain.Role, 0, len(names))
+	for _, n := range names {
+		r, err := s.roleByName(ctx, s.reader, n)
+		if err != nil {
+			return nil, err
+		}
+		roles = append(roles, r)
+	}
+	return roles, nil
+}
+
+func (s *SQL) AssignRole(ctx context.Context, userID, roleName, actorID string) error {
+	r, err := s.roleByName(ctx, s.writer, roleName)
+	if err != nil {
+		return err
+	}
+	_, err = s.writer.ExecContext(ctx, s.q(`INSERT INTO user_roles (user_id, role_id, created_at, created_by) VALUES (?, ?, ?, ?)`),
+		userID, r.ID, time.Now().UTC(), nullable(actorID))
+	if err != nil && !isDuplicate(err) {
+		return err
+	}
+	return nil
+}
+
+func (s *SQL) RevokeRole(ctx context.Context, userID, roleName string) error {
+	_, err := s.writer.ExecContext(ctx, s.q(`DELETE FROM user_roles WHERE user_id = ?
+		AND role_id IN (SELECT id FROM roles WHERE name = ? AND deleted_at IS NULL)`), userID, roleName)
+	return err
+}
+
+// ---------------------------------------------------------------- sessions
+
+func (s *SQL) SaveRefreshToken(ctx context.Context, t domain.RefreshToken) error {
+	now := time.Now().UTC()
+	_, err := s.writer.ExecContext(ctx, s.q(`INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?)`), t.ID, t.UserID, t.TokenHash, t.ExpiresAt.UTC(), now, now)
+	return err
+}
+
+func (s *SQL) RefreshTokenByHash(ctx context.Context, hash string) (domain.RefreshToken, error) {
+	var t domain.RefreshToken
+	err := s.writer.QueryRowContext(ctx,
+		s.q(`SELECT id, user_id, token_hash, expires_at, revoked_at FROM refresh_tokens WHERE token_hash = ?`), hash).
+		Scan(&t.ID, &t.UserID, &t.TokenHash, &t.ExpiresAt, &t.RevokedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.RefreshToken{}, domain.ErrNotFound
+	}
+	return t, err
+}
+
+func (s *SQL) RevokeRefreshToken(ctx context.Context, hash string) error {
+	_, err := s.writer.ExecContext(ctx,
+		s.q(`UPDATE refresh_tokens SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL`), time.Now().UTC(), hash)
+	return err
+}
+
+func (s *SQL) RevokeUserRefreshTokens(ctx context.Context, userID string) error {
+	_, err := s.writer.ExecContext(ctx,
+		s.q(`UPDATE refresh_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`), time.Now().UTC(), userID)
+	return err
+}
+
+// ---------------------------------------------------------------- oauth
+
+func (s *SQL) ProviderByCode(ctx context.Context, code string) (domain.OAuthProvider, error) {
+	var p domain.OAuthProvider
+	var scopes string
+	err := s.reader.QueryRowContext(ctx, s.q(`SELECT id, code, name, auth_url, token_url, userinfo_url, scopes, enabled
+		FROM oauth_providers WHERE code = ? AND deleted_at IS NULL`), code).
+		Scan(&p.ID, &p.Code, &p.Name, &p.AuthURL, &p.TokenURL, &p.UserInfoURL, &scopes, &p.Enabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.OAuthProvider{}, domain.ErrNotFound
+	}
+	p.Scopes = strings.Fields(scopes)
+	return p, err
+}
+
+func (s *SQL) IdentityByProviderUser(ctx context.Context, providerID, providerUserID string) (domain.Identity, error) {
+	var i domain.Identity
+	var email sql.NullString
+	err := s.writer.QueryRowContext(ctx, s.q(`SELECT id, user_id, provider_id, provider_user_id, email FROM user_identities
+		WHERE provider_id = ? AND provider_user_id = ? AND deleted_at IS NULL`), providerID, providerUserID).
+		Scan(&i.ID, &i.UserID, &i.ProviderID, &i.ProviderUserID, &email)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.Identity{}, domain.ErrNotFound
+	}
+	i.Email = email.String
+	return i, err
+}
+
+func (s *SQL) CreateIdentity(ctx context.Context, i domain.Identity) error {
+	now := time.Now().UTC()
+	_, err := s.writer.ExecContext(ctx, s.q(`INSERT INTO user_identities
+		(id, user_id, provider_id, provider_user_id, email, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`),
+		i.ID, i.UserID, i.ProviderID, i.ProviderUserID, nullable(i.Email), now, now)
+	return err
+}
+
+// ---------------------------------------------------------------- audit
+
+func (s *SQL) RecordAudit(ctx context.Context, e domain.AuditEntry) error {
+	meta := []byte("{}")
+	if e.Metadata != nil {
+		b, err := json.Marshal(e.Metadata)
+		if err != nil {
+			return err
+		}
+		meta = b
+	}
+	_, err := s.writer.ExecContext(ctx, s.q(`INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, metadata, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)`),
+		nullable(e.ActorID), e.Action, e.EntityType, nullable(e.EntityID), string(meta), time.Now().UTC())
+	return err
+}
+

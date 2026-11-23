@@ -1,0 +1,66 @@
+// Seed data. Nothing is created from application code: roles, permissions, OAuth providers
+// and the default administrator all come from here. Idempotent (upserts keyed by _id).
+const database = db.getSiblingDB('{{.DBName}}');
+const now = new Date();
+
+function seed(collection, id, doc) {
+  database.getCollection(collection).updateOne(
+    { _id: id },
+    { $setOnInsert: Object.assign({ created_at: now, updated_at: now, deleted_at: null }, doc) },
+    { upsert: true }
+  );
+}
+
+const permissions = [
+  ['00000000-0000-4000-8000-000000001001', 'user:list', 'user', 'list', 'List all users'],
+  ['00000000-0000-4000-8000-000000001002', 'user:read', 'user', 'read', 'Read any user'],
+  ['00000000-0000-4000-8000-000000001003', 'user:delete', 'user', 'delete', 'Soft-delete a user'],
+  ['00000000-0000-4000-8000-000000001004', 'role:read', 'role', 'read', 'List roles'],
+  ['00000000-0000-4000-8000-000000001005', 'role:manage', 'role', 'manage', 'Create roles'],
+  ['00000000-0000-4000-8000-000000001006', 'role:assign', 'role', 'assign', 'Assign or revoke roles for users'],
+];
+for (const [id, code, resource, action, description] of permissions) {
+  seed('permissions', id, { code, resource, action, description });
+}
+
+// admin gets every permission; "user" gets none beyond reading its own account
+seed('roles', '00000000-0000-4000-8000-000000001101', {
+  name: 'admin', description: 'Full access', is_system: true,
+  permissions: permissions.map((p) => p[1]), created_by: null,
+});
+seed('roles', '00000000-0000-4000-8000-000000001102', {
+  name: 'user', description: 'Default role for registered users', is_system: true,
+  permissions: [], created_by: null,
+});
+
+// Default administrator: admin@example.com / admin.
+// must_change_password forces a new password at first login; until then the account can do nothing else.
+seed('users', '00000000-0000-4000-8000-000000002001', {
+  email: 'admin@example.com', email_verified_at: now, name: 'Administrator',
+  password_hash: '{{.AdminPasswordHash}}', status: 'active', must_change_password: true,
+  failed_login_attempts: 0, locked_until: null, last_login_at: null, password_changed_at: null,
+  roles: ['admin'], created_by: null, deleted_by: null,
+});
+
+// Providers are active only when OAUTH_<PROVIDER>_CLIENT_ID and _CLIENT_SECRET are set.
+seed('oauth_providers', '00000000-0000-4000-8000-000000003001', {
+  code: 'google', name: 'Google',
+  auth_url: 'https://accounts.google.com/o/oauth2/v2/auth',
+  token_url: 'https://oauth2.googleapis.com/token',
+  userinfo_url: 'https://openidconnect.googleapis.com/v1/userinfo',
+  scopes: 'openid email profile', enabled: true,
+});
+seed('oauth_providers', '00000000-0000-4000-8000-000000003002', {
+  code: 'github', name: 'GitHub',
+  auth_url: 'https://github.com/login/oauth/authorize',
+  token_url: 'https://github.com/login/oauth/access_token',
+  userinfo_url: 'https://api.github.com/user',
+  scopes: 'read:user user:email', enabled: true,
+});
+
+if (database.audit_logs.countDocuments({ action: 'system.seed' }) === 0) {
+  database.audit_logs.insertOne({
+    actor_id: null, action: 'system.seed', entity_type: 'system', entity_id: null,
+    metadata: { note: 'initial seed applied' }, created_at: now,
+  });
+}

@@ -1,0 +1,45 @@
+-include .env
+export
+
+.PHONY: setup proto tidy migrate-up run-hello run-user run-gateway
+
+# Needs protoc: https://grpc.io/docs/protoc-installation/
+setup:
+	go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
+	go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
+	$(MAKE) proto
+	$(MAKE) tidy
+
+# Each service owns its proto and generated code (<service>/api).
+proto:
+	$(MAKE) -C hello_svc proto
+	$(MAKE) -C user_svc proto
+
+tidy:
+	$(MAKE) -C hello_svc tidy
+	$(MAKE) -C user_svc tidy
+	cd gateway && go mod tidy
+{{- if eq .DB "mongodb"}}
+
+# Needs mongosh. docker compose already applies these on first start.
+migrate-up:
+	for f in user_svc/db/migrations/*.js; do mongosh "$$DATABASE_URL/$$DATABASE_NAME" --file $$f || exit 1; done
+{{- else}}
+
+# Creates the schema and seeds roles, permissions, OAuth providers and the default admin
+# (admin@example.com / admin, must be changed at first login).
+migrate-up:
+	go run github.com/pressly/goose/v3/cmd/goose@latest -dir user_svc/db/migrations {{.DB}} "$$DATABASE_URL" up
+
+migrate-down:
+	go run github.com/pressly/goose/v3/cmd/goose@latest -dir user_svc/db/migrations {{.DB}} "$$DATABASE_URL" down
+{{- end}}
+
+run-hello:
+	go run ./hello_svc
+
+run-user:
+	go run ./user_svc
+
+run-gateway:
+	go run ./gateway

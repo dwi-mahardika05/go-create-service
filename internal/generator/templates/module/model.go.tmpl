@@ -1,0 +1,12 @@
+package {{pkg .L.Domain}}
+
+import "time"
+
+// {{.Camel}} is the {{.Name}} entity. Deletes are soft: the record is hidden, not removed.
+// Add the fields your module needs here, then mirror them in the repository and the migration.
+type {{.Camel}} struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}

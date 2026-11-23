@@ -1,0 +1,17 @@
+# Build any service from the repo root (run `make setup` first so the generated gRPC code exists):
+#   docker build --build-arg SERVICE=gateway -t {{.Name}}-gateway .
+FROM golang:{{.GoVersion}}-alpine AS build
+WORKDIR /src
+COPY . .
+ARG SERVICE
+RUN CGO_ENABLED=0 go build -o /out/app ./${SERVICE}
+
+FROM alpine:3.20
+ARG SERVICE
+RUN adduser -D -u 10001 app
+WORKDIR /srv
+# Copies the service directory so the gateway finds static/ and swagger.yaml.
+COPY --from=build /src/${SERVICE}/ /srv/
+COPY --from=build /out/app /usr/local/bin/app
+USER app
+ENTRYPOINT ["app"]

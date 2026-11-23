@@ -1,0 +1,39 @@
+// Schema for MongoDB. Run by the mongo container on first start (docker-entrypoint-initdb.d)
+// or manually:  mongosh "$DATABASE_URL/$DATABASE_NAME" --file <this file>   (safe to repeat)
+//
+// Conventions, same as the SQL schema:
+//   * _id          application-generated UUID string
+//   * created_at / updated_at   set by the application on every write
+//   * deleted_at   soft delete. Always present: null while live, a date once deleted. Unique
+//                  indexes only cover live documents ({ deleted_at: null }).
+//   * created_by / updated_by / deleted_by   the acting user, null for the system
+//
+// Users embed their role names (roles: [..]); roles embed the permission codes they grant.
+const database = db.getSiblingDB('{{.DBName}}');
+
+const collections = ['permissions', 'roles', 'users', 'refresh_tokens', 'oauth_providers', 'user_identities', 'audit_logs'];
+for (const name of collections) {
+  if (!database.getCollectionNames().includes(name)) {
+    database.createCollection(name);
+  }
+}
+
+const live = { deleted_at: { $type: 'null' } };
+
+database.permissions.createIndex({ code: 1 }, { name: 'ux_permissions_code_active', unique: true, partialFilterExpression: live });
+database.roles.createIndex({ name: 1 }, { name: 'ux_roles_name_active', unique: true, partialFilterExpression: live });
+database.users.createIndex({ email: 1 }, { name: 'ux_users_email_active', unique: true, partialFilterExpression: live });
+database.users.createIndex({ status: 1 }, { name: 'ix_users_status' });
+database.refresh_tokens.createIndex({ token_hash: 1 }, { name: 'ux_refresh_tokens_hash', unique: true });
+database.refresh_tokens.createIndex({ user_id: 1 }, { name: 'ix_refresh_tokens_user' });
+// Expired refresh tokens are removed by MongoDB itself shortly after expires_at.
+database.refresh_tokens.createIndex({ expires_at: 1 }, { name: 'ttl_refresh_tokens_expires', expireAfterSeconds: 0 });
+database.oauth_providers.createIndex({ code: 1 }, { name: 'ux_oauth_providers_code_active', unique: true, partialFilterExpression: live });
+database.user_identities.createIndex(
+  { provider_id: 1, provider_user_id: 1 },
+  { name: 'ux_user_identities_provider_user_active', unique: true, partialFilterExpression: live }
+);
+database.user_identities.createIndex({ user_id: 1 }, { name: 'ix_user_identities_user' });
+database.audit_logs.createIndex({ entity_type: 1, entity_id: 1 }, { name: 'ix_audit_logs_entity' });
+database.audit_logs.createIndex({ actor_id: 1 }, { name: 'ix_audit_logs_actor' });
+database.audit_logs.createIndex({ created_at: 1 }, { name: 'ix_audit_logs_created' });

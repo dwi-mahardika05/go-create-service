@@ -1,0 +1,43 @@
+package {{pkg .L.Rest}}
+
+import (
+	"context"
+	"errors"
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+
+	consts "{{imp .L.Constants}}"
+	domain "{{imp .L.Domain}}"
+	dto "{{imp .L.Dto}}"
+	httpx "{{imp .L.Router}}"
+)
+
+// Greeter is the use case this handler depends on (defined here, implemented in core).
+type Greeter interface {
+	Greet(ctx context.Context, name string) (domain.Greeting, error)
+}
+
+type Handler struct{ greeter Greeter }
+
+func New(g Greeter) *Handler { return &Handler{greeter: g} }
+
+func (h *Handler) InitializeRoute(r httpx.Router) {
+	r.GET("/api/v1/hello", h.hello)
+}
+
+func (h *Handler) hello(c *gin.Context) {
+	g, err := h.greeter.Greet(c.Request.Context(), c.Query("name"))
+	if err != nil {
+		jsonErr(c, http.StatusInternalServerError, err)
+		return
+	}
+	c.JSON(http.StatusOK, dto.Response{Code: http.StatusOK, Message: "ok", Data: g})
+}
+
+func jsonErr(c *gin.Context, code int, err error) {
+	if errors.Is(err, consts.ErrNoData) {
+		code = http.StatusNotFound
+	}
+	c.JSON(code, dto.Response{Code: code, Message: err.Error()})
+}

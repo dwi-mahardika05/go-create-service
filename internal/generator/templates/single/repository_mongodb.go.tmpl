@@ -1,0 +1,14 @@
+package {{pkg .L.Repo}}
+
+import "go.mongodb.org/mongo-driver/mongo"
+
+// Repository holds the database handles. Read with reader, write with writer.
+// Generated modules (go-create-service -m <name>) bring their own repository file; use this type
+// for anything shared, such as queries on the built-in collections from the init migration.
+// Remember soft delete: filter deleted_at: null in reads and set deleted_at instead of deleting.
+type Repository struct {
+	reader *mongo.Database
+	writer *mongo.Database
+}
+
+func New(reader, writer *mongo.Database) *Repository { return &Repository{reader: reader, writer: writer} }

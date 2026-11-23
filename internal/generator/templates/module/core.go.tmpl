@@ -1,0 +1,83 @@
+package {{pkg .L.Core}}
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"strings"
+	"time"
+
+	domain "{{imp .L.Domain}}"
+)
+
+// {{.Camel}}Store is what the service needs from storage. It is defined here and implemented
+// by the repository package, so the business logic never depends on a database driver.
+type {{.Camel}}Store interface {
+	Create(ctx context.Context, v domain.{{.Camel}}) error
+	Get(ctx context.Context, id string) (domain.{{.Camel}}, error)
+	List(ctx context.Context, limit, offset int) ([]domain.{{.Camel}}, error)
+	Update(ctx context.Context, v domain.{{.Camel}}) error
+	Delete(ctx context.Context, id string) error
+}
+
+// {{.Camel}}Service holds the business logic of the {{.Name}} module. Every transport calls this
+// same code, so nothing here knows about HTTP or protobuf.
+type {{.Camel}}Service struct{ store {{.Camel}}Store }
+
+func New{{.Camel}}Service(store {{.Camel}}Store) *{{.Camel}}Service {
+	return &{{.Camel}}Service{store: store}
+}
+
+func (s *{{.Camel}}Service) Create(ctx context.Context, name string) (domain.{{.Camel}}, error) {
+	now := time.Now().UTC()
+	v := domain.{{.Camel}}{ID: new{{.Camel}}ID(), Name: strings.TrimSpace(name), CreatedAt: now, UpdatedAt: now}
+	if err := s.store.Create(ctx, v); err != nil {
+		return domain.{{.Camel}}{}, err
+	}
+	return v, nil
+}
+
+func (s *{{.Camel}}Service) Get(ctx context.Context, id string) (domain.{{.Camel}}, error) {
+	return s.store.Get(ctx, id)
+}
+
+// List returns at most limit records (default 50, maximum 100) starting at offset.
+func (s *{{.Camel}}Service) List(ctx context.Context, limit, offset int) ([]domain.{{.Camel}}, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	return s.store.List(ctx, limit, offset)
+}
+
+func (s *{{.Camel}}Service) Update(ctx context.Context, id, name string) (domain.{{.Camel}}, error) {
+	v, err := s.store.Get(ctx, id)
+	if err != nil {
+		return domain.{{.Camel}}{}, err
+	}
+	v.Name = strings.TrimSpace(name)
+	v.UpdatedAt = time.Now().UTC()
+	if err := s.store.Update(ctx, v); err != nil {
+		return domain.{{.Camel}}{}, err
+	}
+	return v, nil
+}
+
+func (s *{{.Camel}}Service) Delete(ctx context.Context, id string) error {
+	return s.store.Delete(ctx, id)
+}
+
+// new{{.Camel}}ID returns a random UUID (version 4), the same id format the schema uses.
+func new{{.Camel}}ID() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	h := hex.EncodeToString(b)
+	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
+}

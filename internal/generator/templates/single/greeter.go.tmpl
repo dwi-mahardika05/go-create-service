@@ -1,0 +1,22 @@
+package {{pkg .L.Core}}
+
+import (
+	"context"
+	"strings"
+
+	domain "{{imp .L.Domain}}"
+)
+
+// Greeter holds the business logic. Every transport (REST, gRPC, GraphQL, ...)
+// calls this same code, so nothing here knows about HTTP or protobuf.
+type Greeter struct{}
+
+func NewGreeter() *Greeter { return &Greeter{} }
+
+func (g *Greeter) Greet(_ context.Context, name string) (domain.Greeting, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = "World"
+	}
+	return domain.Greeting{Message: "Hello, " + name + "!"}, nil
+}

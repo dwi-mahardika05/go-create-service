@@ -1,0 +1,51 @@
+package {{pkg .L.WS}}
+
+import (
+	"context"
+	"net/http"
+
+	"github.com/gorilla/websocket"
+
+	domain "{{imp .L.Domain}}"
+	httpx "{{imp .L.Router}}"
+)
+
+// Greeter is the use case this handler depends on (defined here, implemented in core).
+type Greeter interface {
+	Greet(ctx context.Context, name string) (domain.Greeting, error)
+}
+
+type Handler struct {
+	greeter  Greeter
+	upgrader websocket.Upgrader // default CheckOrigin only allows same-origin; adjust for your frontend
+}
+
+func New(g Greeter) *Handler { return &Handler{greeter: g} }
+
+func (h *Handler) InitializeRoute(r httpx.Router) {
+	httpx.Mount(r, http.MethodGet, "/ws", http.HandlerFunc(h.serve))
+}
+
+// serve answers every text message with a greeting.
+func (h *Handler) serve(w http.ResponseWriter, req *http.Request) {
+	conn, err := h.upgrader.Upgrade(w, req, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+
+	for {
+		_, msg, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		g, err := h.greeter.Greet(req.Context(), string(msg))
+		reply := g.Message
+		if err != nil {
+			reply = "error: " + err.Error()
+		}
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(reply)); err != nil {
+			return
+		}
+	}
+}

@@ -1,0 +1,45 @@
+services:
+{{- if eq .DB "postgres"}}
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: {{.DBName}}
+    ports:
+      - "5432:5432"
+    volumes:
+      - db-data:/var/lib/postgresql/data
+{{- else if eq .DB "mysql"}}
+  db:
+    image: mysql:8
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: {{.DBName}}
+    ports:
+      - "3306:3306"
+    volumes:
+      - db-data:/var/lib/mysql
+{{- else if eq .DB "mongodb"}}
+  db:
+    image: mongo:7
+    environment:
+      MONGO_INITDB_DATABASE: {{.DBName}}
+    ports:
+      - "27017:27017"
+    volumes:
+      - db-data:/data/db
+      # .js files here run once, on the first start of an empty volume (schema + seed)
+      - ./{{.L.DB}}/migrations:/docker-entrypoint-initdb.d:ro
+{{- end}}
+{{- if .Redis}}
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+{{- end}}
+{{- if .DB}}
+
+volumes:
+  db-data:
+{{- end}}

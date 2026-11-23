@@ -1,0 +1,10 @@
+.PHONY: proto tidy
+
+# Generates api/user/v1/*.pb.go from api/proto (commit the result so consumers need no protoc).
+proto:
+	cd api && protoc -I proto --go_out=. --go_opt=paths=source_relative \
+	    --go-grpc_out=. --go-grpc_opt=paths=source_relative user/v1/user.proto
+
+tidy:
+	cd api && go mod tidy
+	go mod tidy

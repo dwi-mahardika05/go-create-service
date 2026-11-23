@@ -1,0 +1,54 @@
+package core
+
+import (
+	"context"
+	"time"
+
+	"{{.ModulePath}}/user_svc/domain"
+)
+
+// Store is the persistence port, implemented in the repository package.
+//
+// Rules every implementation follows:
+//   - soft-deleted rows (deleted_at set) are never returned and never counted for uniqueness;
+//   - lookups return domain.ErrNotFound when nothing matches;
+//   - CreateUser returns domain.ErrEmailTaken and CreateRole domain.ErrRoleExists on duplicates;
+//   - actorID is the user who performed the change ("" for the system) and is stored in the
+//     created_by / deleted_by columns.
+type Store interface {
+	// Users
+	CreateUser(ctx context.Context, u domain.User) (domain.User, error)
+	UserByEmail(ctx context.Context, email string) (domain.User, error)
+	UserByID(ctx context.Context, id string) (domain.User, error)
+	ListUsers(ctx context.Context, limit, offset int) ([]domain.User, error)
+	SoftDeleteUser(ctx context.Context, id, actorID string) error
+	// SetPassword stores a new hash ("" clears it) and the must-change flag.
+	SetPassword(ctx context.Context, userID, hash string, mustChange bool) error
+	MarkEmailVerified(ctx context.Context, userID string) error
+	RecordLoginSuccess(ctx context.Context, userID string) error
+	// RecordLoginFailure counts a failed attempt and locks the account for lockFor after maxAttempts.
+	RecordLoginFailure(ctx context.Context, userID string, maxAttempts int, lockFor time.Duration) error
+
+	// Roles and permissions
+	UserRoles(ctx context.Context, userID string) ([]string, error)
+	UserPermissions(ctx context.Context, userID string) ([]string, error)
+	CreateRole(ctx context.Context, r domain.Role, actorID string) (domain.Role, error)
+	RoleByName(ctx context.Context, name string) (domain.Role, error)
+	ListRoles(ctx context.Context) ([]domain.Role, error)
+	AssignRole(ctx context.Context, userID, roleName, actorID string) error
+	RevokeRole(ctx context.Context, userID, roleName string) error
+
+	// Sessions
+	SaveRefreshToken(ctx context.Context, t domain.RefreshToken) error
+	RefreshTokenByHash(ctx context.Context, hash string) (domain.RefreshToken, error)
+	RevokeRefreshToken(ctx context.Context, hash string) error
+	RevokeUserRefreshTokens(ctx context.Context, userID string) error
+
+	// OAuth
+	ProviderByCode(ctx context.Context, code string) (domain.OAuthProvider, error)
+	IdentityByProviderUser(ctx context.Context, providerID, providerUserID string) (domain.Identity, error)
+	CreateIdentity(ctx context.Context, i domain.Identity) error
+
+	// Audit
+	RecordAudit(ctx context.Context, e domain.AuditEntry) error
+}

@@ -1,0 +1,57 @@
+package {{pkg .L.SOAP}}
+
+import (
+	"bytes"
+	"context"
+	"encoding/xml"
+	"fmt"
+	"net/http"
+
+	domain "{{imp .L.Domain}}"
+	httpx "{{imp .L.Router}}"
+)
+
+// Greeter is the use case this handler depends on (defined here, implemented in core).
+type Greeter interface {
+	Greet(ctx context.Context, name string) (domain.Greeting, error)
+}
+
+type Handler struct{ greeter Greeter }
+
+func New(g Greeter) *Handler { return &Handler{greeter: g} }
+
+func (h *Handler) InitializeRoute(r httpx.Router) {
+	httpx.Mount(r, http.MethodPost, "/soap", http.HandlerFunc(h.serve))
+}
+
+type helloRequest struct {
+	Name string `xml:"Name"`
+}
+
+type requestEnvelope struct {
+	XMLName xml.Name `xml:"Envelope"`
+	Body    struct {
+		Hello *helloRequest `xml:"Hello"`
+	} `xml:"Body"`
+}
+
+// serve handles a SOAP 1.1 envelope: <Body><Hello><Name>..</Name></Hello></Body>.
+func (h *Handler) serve(w http.ResponseWriter, req *http.Request) {
+	var env requestEnvelope
+	if err := xml.NewDecoder(http.MaxBytesReader(w, req.Body, 1<<20)).Decode(&env); err != nil || env.Body.Hello == nil {
+		http.Error(w, "invalid SOAP envelope", http.StatusBadRequest)
+		return
+	}
+	g, err := h.greeter.Greet(req.Context(), env.Body.Hello.Name)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	var msg bytes.Buffer
+	_ = xml.EscapeText(&msg, []byte(g.Message))
+	w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+	fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>`+
+		`<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body>`+
+		`<HelloResponse><Message>%s</Message></HelloResponse>`+
+		`</soap:Body></soap:Envelope>`, msg.String())
+}

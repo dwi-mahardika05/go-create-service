@@ -1,0 +1,43 @@
+-include .env
+export
+
+.PHONY: run build tidy{{if .GRPC}} proto setup{{end}}{{if and .DB (ne .DB "mongodb")}} migrate-up migrate-down{{else if .DB}} migrate-up{{end}}
+
+run:
+	go run {{.MainPkg}}
+
+build:
+	go build -o bin/{{.Name}} {{.MainPkg}}
+
+tidy:
+	go mod tidy
+{{- if .GRPC}}
+
+proto:
+	mkdir -p {{.L.GRPC}}/pb
+	protoc -I proto --go_out={{.L.GRPC}}/pb --go_opt=paths=source_relative \
+	    --go-grpc_out={{.L.GRPC}}/pb --go-grpc_opt=paths=source_relative proto/hello.proto
+
+setup:
+	go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
+	go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
+	$(MAKE) proto
+	go mod tidy
+{{- end}}
+{{- if and .DB (ne .DB "mongodb")}}
+
+# goose is run through `go run`, so nothing needs to be installed.
+GOOSE = go run github.com/pressly/goose/v3/cmd/goose@latest
+
+# Applies schema and seed data (default admin: admin@example.com / admin).
+migrate-up:
+	$(GOOSE) -dir {{.L.DB}}/migrations {{.DB}} "$$DATABASE_URL" up
+
+migrate-down:
+	$(GOOSE) -dir {{.L.DB}}/migrations {{.DB}} "$$DATABASE_URL" down
+{{- else if .DB}}
+
+# Needs mongosh. docker compose already applies these on first start.
+migrate-up:
+	for f in {{.L.DB}}/migrations/*.js; do mongosh "$$DATABASE_URL/$$DATABASE_NAME" --file $$f || exit 1; done
+{{- end}}

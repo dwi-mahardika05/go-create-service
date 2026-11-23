@@ -1,0 +1,105 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"time"
+
+	"github.com/joho/godotenv"
+)
+
+type OAuthClient struct {
+	ClientID     string
+	ClientSecret string
+}
+
+type Config struct {
+	GRPCPort        string
+	ShutdownTimeout time.Duration
+	ShutdownDrain   time.Duration
+
+	JWTSecret  string
+	Issuer     string
+	AccessTTL  time.Duration
+	RefreshTTL time.Duration
+
+	PublicBaseURL string
+	OAuth         map[string]OAuthClient
+
+	DatabaseURL string
+{{- if eq .DB "mongodb"}}
+	DatabaseName string
+{{- else}}
+	DatabaseReadURL string // optional read replica; empty means reads use DatabaseURL
+{{- end}}
+}
+
+func Load() (*Config, error) {
+	_ = godotenv.Load()
+
+	secret := os.Getenv("JWT_SECRET")
+	if len(secret) < 32 {
+		return nil, errors.New("JWT_SECRET must be set and at least 32 characters long")
+	}
+	timeout, err := duration("SHUTDOWN_TIMEOUT", 15*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	drain, err := duration("SHUTDOWN_DRAIN", 0)
+	if err != nil {
+		return nil, err
+	}
+	access, err := duration("ACCESS_TOKEN_TTL", 15*time.Minute)
+	if err != nil {
+		return nil, err
+	}
+	refresh, err := duration("REFRESH_TOKEN_TTL", 30*24*time.Hour)
+	if err != nil {
+		return nil, err
+	}
+
+	return &Config{
+		GRPCPort:        getenv("USER_GRPC_PORT", "9002"),
+		ShutdownTimeout: timeout,
+		ShutdownDrain:   drain,
+		JWTSecret:       secret,
+		Issuer:          getenv("JWT_ISSUER", "{{.Name}}"),
+		AccessTTL:       access,
+		RefreshTTL:      refresh,
+		PublicBaseURL:   getenv("PUBLIC_BASE_URL", "http://localhost:8080"),
+		OAuth: map[string]OAuthClient{
+			"google": {ClientID: os.Getenv("OAUTH_GOOGLE_CLIENT_ID"), ClientSecret: os.Getenv("OAUTH_GOOGLE_CLIENT_SECRET")},
+			"github": {ClientID: os.Getenv("OAUTH_GITHUB_CLIENT_ID"), ClientSecret: os.Getenv("OAUTH_GITHUB_CLIENT_SECRET")},
+		},
+{{- if eq .DB "postgres"}}
+		DatabaseURL:     getenv("DATABASE_URL", "postgres://postgres:postgres@localhost:5432/{{.DBName}}?sslmode=disable"),
+		DatabaseReadURL: os.Getenv("DATABASE_READ_URL"),
+{{- else if eq .DB "mysql"}}
+		DatabaseURL:     getenv("DATABASE_URL", "root:root@tcp(localhost:3306)/{{.DBName}}?parseTime=true"),
+		DatabaseReadURL: os.Getenv("DATABASE_READ_URL"),
+{{- else if eq .DB "mongodb"}}
+		DatabaseURL:  getenv("DATABASE_URL", "mongodb://localhost:27017"),
+		DatabaseName: getenv("DATABASE_NAME", "{{.DBName}}"),
+{{- end}}
+	}, nil
+}
+
+func getenv(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func duration(key string, def time.Duration) (time.Duration, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return def, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("%s must be a duration such as 15s or 720h", key)
+	}
+	return d, nil
+}

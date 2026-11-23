@@ -1,0 +1,45 @@
+package db
+
+import (
+	"context"
+	"time"
+
+	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
+	"go.mongodb.org/mongo-driver/mongo/readpref"
+)
+
+// ReaderWriter gives a Writer handle (primary) and a Reader handle that prefers secondaries
+// when the deployment has them and falls back to the primary otherwise. Read from Writer when
+// you must see something you just wrote.
+type ReaderWriter struct {
+	client *mongo.Client
+	Reader *mongo.Database
+	Writer *mongo.Database
+}
+
+// NewReaderWriter connects to uri (which may list a replica set) and selects database name.
+func NewReaderWriter(ctx context.Context, uri, name string) (*ReaderWriter, error) {
+	connectCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	client, err := mongo.Connect(connectCtx, options.Client().ApplyURI(uri))
+	if err != nil {
+		return nil, err
+	}
+	if err := client.Ping(connectCtx, nil); err != nil {
+		_ = client.Disconnect(connectCtx)
+		return nil, err
+	}
+	return &ReaderWriter{
+		client: client,
+		Writer: client.Database(name),
+		Reader: client.Database(name, options.Database().SetReadPreference(readpref.SecondaryPreferred())),
+	}, nil
+}
+
+// Ping checks the connection. Use it for readiness checks.
+func (rw *ReaderWriter) Ping(ctx context.Context) error { return rw.client.Ping(ctx, nil) }
+
+// Close disconnects the client.
+func (rw *ReaderWriter) Close(ctx context.Context) error { return rw.client.Disconnect(ctx) }

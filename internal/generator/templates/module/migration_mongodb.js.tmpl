@@ -1,0 +1,12 @@
+// Collection and indexes for the {{.Name}} module. Run by the mongo container on the first start
+// of an empty volume (docker-entrypoint-initdb.d) or with `make migrate-up`. Safe to run more than once.
+//
+// Same conventions as the init migration: _id is a UUID string, deleted_at is always present
+// (null while live) and created_by / updated_by / deleted_by name the acting user.
+const database = db.getSiblingDB('{{.DBName}}');
+
+if (!database.getCollectionNames().includes('{{.Table}}')) {
+  database.createCollection('{{.Table}}');
+}
+
+database.getCollection('{{.Table}}').createIndex({ created_at: 1 }, { name: 'ix_{{.Table}}_created' });

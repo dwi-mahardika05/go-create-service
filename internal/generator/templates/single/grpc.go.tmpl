@@ -1,0 +1,53 @@
+package {{pkg .L.GRPC}}
+
+import (
+	"context"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	domain "{{imp .L.Domain}}"
+	pb "{{imp .L.GRPC}}/pb"
+)
+
+// Greeter is the use case this service depends on (defined here, implemented in core).
+type Greeter interface {
+	Greet(ctx context.Context, name string) (domain.Greeting, error)
+}
+
+// Service is implemented by every gRPC service. This is the gRPC counterpart of
+// the HTTP Handler interface: add a service, pass it to Register from the server package.
+type Service interface {
+	Register(s *grpc.Server)
+}
+
+func Register(s *grpc.Server, services ...Service) {
+	for _, svc := range services {
+		svc.Register(s)
+	}
+}
+
+// NewServer builds the gRPC server (recovery, health, reflection) and registers the services.
+func NewServer(addr string, services ...Service) *GRPCServer {
+	g := NewGRPCServer(addr)
+	Register(g.Server(), services...)
+	return g
+}
+
+type HelloService struct {
+	pb.UnimplementedHelloServiceServer
+	greeter Greeter
+}
+
+func NewHelloService(g Greeter) *HelloService { return &HelloService{greeter: g} }
+
+func (s *HelloService) Register(srv *grpc.Server) { pb.RegisterHelloServiceServer(srv, s) }
+
+func (s *HelloService) SayHello(ctx context.Context, req *pb.SayHelloRequest) (*pb.SayHelloResponse, error) {
+	g, err := s.greeter.Greet(ctx, req.GetName())
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	return &pb.SayHelloResponse{Message: g.Message}, nil
+}

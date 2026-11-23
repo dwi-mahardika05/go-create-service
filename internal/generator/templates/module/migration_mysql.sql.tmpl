@@ -1,0 +1,18 @@
+-- +goose Up
+-- Same conventions as the init migration: UUID ids stored as VARCHAR(36), soft delete through
+-- deleted_at, updated_at refreshed by MySQL, and *_by columns for the acting user. Add the
+-- columns your module needs here (and to the model and repository).
+CREATE TABLE {{.Table}} (
+    id         VARCHAR(36)  PRIMARY KEY,
+    name       VARCHAR(255) NOT NULL,
+    created_at DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    updated_at DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+    deleted_at DATETIME(6)  NULL,
+    created_by VARCHAR(36)  NULL,
+    updated_by VARCHAR(36)  NULL,
+    deleted_by VARCHAR(36)  NULL,
+    KEY ix_{{.Table}}_created (created_at)
+);
+
+-- +goose Down
+DROP TABLE IF EXISTS {{.Table}};

@@ -1,0 +1,40 @@
+package {{pkg .L.Router}}
+
+import (
+	"log"
+	"net/http"
+	"runtime/debug"
+	"strings"
+)
+
+type Router = *http.ServeMux
+
+// Handler is implemented by every HTTP handler; InitializeRoute registers its routes.
+type Handler interface {
+	InitializeRoute(r Router)
+}
+
+func NewRouter() Router {
+	return http.NewServeMux()
+}
+
+// Mount registers a plain net/http handler. A trailing "*" matches a subtree.
+func Mount(r Router, method, path string, h http.Handler) {
+	r.Handle(method+" "+strings.TrimSuffix(path, "*"), h)
+}
+
+// recoverer turns a panic in a handler into a 500 instead of killing the connection.
+func recoverer(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				if rec == http.ErrAbortHandler {
+					panic(rec)
+				}
+				log.Printf("panic: %v\n%s", rec, debug.Stack())
+				http.Error(w, "internal server error", http.StatusInternalServerError)
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
