@@ -1,4 +1,4 @@
-package repository
+package {{.U.RepoPkg}}
 
 import (
 	"context"
@@ -11,7 +11,7 @@ import (
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 
-	"{{.ModulePath}}/user_svc/domain"
+	domain "{{.U.DomainImp}}"
 )
 
 // Mongo implements core.Store on MongoDB. The collections, unique indexes and seed data are

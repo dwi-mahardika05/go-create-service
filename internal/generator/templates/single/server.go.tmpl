@@ -5,6 +5,10 @@ import (
 {{- if .HTTP}}
 	"errors"
 {{- end}}
+{{- if .UserFeature}}
+	"log"
+	"time"
+{{- end}}
 
 	cfg "{{imp .L.Config}}"
 	core "{{imp .L.Core}}"
@@ -30,6 +34,12 @@ import (
 {{- if .DB}}
 	dbx "{{imp .L.DB}}"
 	repo "{{imp .L.Repo}}"
+{{- end}}
+{{- if .UserFeature}}
+	breaker "{{.U.BreakerImp}}"
+	usercore "{{.U.CoreImp}}"
+	userhttp "{{.U.HandlerImp}}"
+	userrepo "{{.U.RepoImp}}"
 {{- end}}
 {{- if .Redis}}
 	redisx "{{imp .L.Redis}}"
@@ -60,6 +70,32 @@ func Run(ctx context.Context, c *cfg.Config) error {
 		m.OnClose("database", rw.Close)
 		_ = repo.New(rw.Reader, rw.Writer) // pass repositories to your core logic here
 {{- end}}
+{{- if .UserFeature}}
+
+		// Accounts, roles, sessions and OAuth sign-in (the user module). Calls to OAuth
+		// providers go through a circuit breaker.
+		oauthBreaker := breaker.New(breaker.Config{
+			Name:             "oauth",
+			FailureThreshold: 5,
+			OpenTimeout:      30 * time.Second,
+			OnStateChange: func(name string, from, to breaker.State) {
+				log.Printf("circuit breaker %s: %s -> %s", name, from, to)
+			},
+		})
+		oauthClients := map[string]usercore.OAuthClient{}
+		for code, cl := range c.OAuth {
+			oauthClients[code] = usercore.OAuthClient{ClientID: cl.ClientID, ClientSecret: cl.ClientSecret}
+		}
+		userSvc := usercore.NewService({{if eq .DB "mongodb"}}userrepo.NewMongo(rw.Reader, rw.Writer){{else}}userrepo.NewSQL(rw.Reader, rw.Writer, "{{.DB}}"){{end}}, usercore.Config{
+			JWTSecret:     []byte(c.JWTSecret),
+			Issuer:        c.JWTIssuer,
+			AccessTTL:     c.AccessTTL,
+			RefreshTTL:    c.RefreshTTL,
+			PublicBaseURL: c.PublicBaseURL,
+			OAuth:         oauthClients,
+			HTTPClient:    usercore.NewBreakerClient(oauthBreaker, 10*time.Second),
+		})
+{{- end}}
 {{- if .Redis}}
 
 		cache := redisx.New(c.RedisAddr, c.RedisPassword, c.RedisDB)
@@ -74,6 +110,9 @@ func Run(ctx context.Context, c *cfg.Config) error {
 		handlers := []httpx.Handler{}
 {{- if .REST}}
 		handlers = append(handlers, resthello.New(greeter))
+{{- end}}
+{{- if .UserFeature}}
+		handlers = append(handlers, userhttp.NewUserHandler(userSvc))
 {{- end}}
 {{- if .GraphQL}}
 		gql, err := gqlapi.New(greeter)

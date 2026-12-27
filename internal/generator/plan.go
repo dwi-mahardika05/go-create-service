@@ -79,6 +79,21 @@ func singlePlan(d Data) []entry {
 			entry{"micro/user/migration_" + kind + "_seed." + ext + ".tmpl", L.DB + "/migrations/00002_seed." + ext},
 		)
 	}
+	if d.UserFeature {
+		// The user module: accounts, roles and permissions, sessions, OAuth sign-in and an audit log.
+		// Domain, core and repository are the same templates user_svc uses in the microservice concept.
+		U := d.UL
+		p = append(p,
+			entry{"micro/user/domain.go.tmpl", U.Domain + "/user.go"},
+			entry{"micro/user/store.go.tmpl", U.Core + "/user_store.go"},
+			entry{"micro/user/service.go.tmpl", U.Core + "/user_service.go"},
+			entry{"micro/user/acl.go.tmpl", U.Core + "/user_acl.go"},
+			entry{"micro/user/oauth.go.tmpl", U.Core + "/user_oauth.go"},
+			entry{"micro/user/repository_" + dbKind(d) + ".go.tmpl", U.Repo + "/user.go"},
+			entry{"single/user_handler.go.tmpl", U.Handler + "/user.go"},
+			entry{"single/auth_middleware.go.tmpl", L.Middleware + "/auth.go"},
+		)
+	}
 	if d.Redis {
 		p = append(p,
 			entry{"single/cache.go.tmpl", L.Cache + "/cache.go"},

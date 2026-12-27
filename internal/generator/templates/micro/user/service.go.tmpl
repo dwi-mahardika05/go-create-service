@@ -1,4 +1,4 @@
-package core
+package {{.U.CorePkg}}
 
 import (
 	"context"
@@ -18,7 +18,7 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
 
-	"{{.ModulePath}}/user_svc/domain"
+	domain "{{.U.DomainImp}}"
 )
 
 type OAuthClient struct {
@@ -36,7 +36,7 @@ type Config struct {
 	MaxLoginAttempts int
 	LockFor          time.Duration
 
-	// PublicBaseURL is the browser-facing URL of the gateway, used to build OAuth redirect URLs.
+	// PublicBaseURL is the browser-facing URL of the HTTP server, used to build OAuth redirect URLs.
 	PublicBaseURL string
 	// OAuth holds client credentials per provider code. Providers without credentials stay disabled.
 	OAuth map[string]OAuthClient

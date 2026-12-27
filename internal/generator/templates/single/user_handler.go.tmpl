@@ -1,0 +1,507 @@
+{{- $router := "Router"}}{{$mount := "Mount"}}{{if not .U.Embedded}}{{$router = "httpx.Router"}}{{$mount = "httpx.Mount"}}{{end -}}
+package {{.U.HandlerPkg}}
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	core "{{.U.CoreImp}}"
+	domain "{{.U.DomainImp}}"
+	dto "{{.U.DtoImp}}"
+	middleware "{{.U.MiddlewareImp}}"
+{{- if not .U.Embedded}}
+	httpx "{{.U.RouterImp}}"
+{{- end}}
+)
+
+const (
+	uaAPI         = "/api/v1"
+	uaStateCookie = "oauth_state"
+	uaOAuthBase   = uaAPI + "/auth/oauth/"
+	uaUsersBase   = uaAPI + "/users/"
+)
+
+// UserService is the use case this handler depends on (defined here, implemented by
+// *core.Service). It also satisfies middleware.Authenticator.
+type UserService interface {
+	Register(ctx context.Context, name, email, password string) (domain.User, error)
+	Login(ctx context.Context, email, password string) (core.Tokens, error)
+	Refresh(ctx context.Context, refreshToken string) (core.Tokens, error)
+	Logout(ctx context.Context, refreshToken string) error
+	Authenticate(ctx context.Context, accessToken string) (domain.Principal, error)
+	OAuthStart(ctx context.Context, provider string) (authURL, state string, err error)
+	OAuthCallback(ctx context.Context, provider, code, state string) (core.Tokens, error)
+	ChangePassword(ctx context.Context, p domain.Principal, current, next string) (core.Tokens, error)
+	GetUser(ctx context.Context, p domain.Principal, id string) (domain.User, error)
+	ListUsers(ctx context.Context, p domain.Principal, limit, offset int) ([]domain.User, error)
+	DeleteUser(ctx context.Context, p domain.Principal, id string) error
+	CreateRole(ctx context.Context, p domain.Principal, name, description string, permissions []string) (domain.Role, error)
+	ListRoles(ctx context.Context, p domain.Principal) ([]domain.Role, error)
+	AssignRole(ctx context.Context, p domain.Principal, userID, role string) error
+	RevokeRole(ctx context.Context, p domain.Principal, userID, role string) error
+}
+
+// UserHandler serves registration, sign-in (password and OAuth), the signed-in user's profile,
+// user administration and roles. It is written against net/http and attached with Mount, so it
+// behaves the same with chi, stdlib, gin, echo and fiber.
+type UserHandler struct{ svc UserService }
+
+func NewUserHandler(s UserService) *UserHandler { return &UserHandler{svc: s} }
+
+// InitializeRoute attaches the routes:
+//
+//	public         POST /auth/register, /auth/login, /auth/refresh, /auth/logout
+//	               GET  /auth/oauth/{provider}/login, /auth/oauth/{provider}/callback
+//	signed in      GET  /me, POST /me/password   (allowed while a password change is pending)
+//	               GET  /users (user:list), /users/{id} (yourself, or user:read)
+//	               DELETE /users/{id} (user:delete), DELETE /users/{id}/roles/{role} (role:assign)
+//	               PUT  /users/{id}/roles/{role} (role:assign)
+//	               GET  /roles (role:read), POST /roles (role:manage)
+//
+// Every path is under /api/v1. The user service checks the permissions again, so the checks
+// here are early exits and not the only guard.
+func (h *UserHandler) InitializeRoute(r {{$router}}) {
+	{{$mount}}(r, http.MethodPost, uaAPI+"/auth/register", http.HandlerFunc(h.register))
+	{{$mount}}(r, http.MethodPost, uaAPI+"/auth/login", http.HandlerFunc(h.login))
+	{{$mount}}(r, http.MethodPost, uaAPI+"/auth/refresh", http.HandlerFunc(h.refresh))
+	{{$mount}}(r, http.MethodPost, uaAPI+"/auth/logout", http.HandlerFunc(h.logout))
+	{{$mount}}(r, http.MethodGet, uaOAuthBase+"*", http.HandlerFunc(h.oauth))
+
+	{{$mount}}(r, http.MethodGet, uaAPI+"/me", h.open(h.me))
+	{{$mount}}(r, http.MethodPost, uaAPI+"/me/password", h.open(h.changePassword))
+
+	{{$mount}}(r, http.MethodGet, uaAPI+"/users", h.guarded(h.listUsers, middleware.RequirePermission(domain.PermUserList)))
+	{{$mount}}(r, http.MethodGet, uaUsersBase+"*", h.guarded(h.userGet))
+	{{$mount}}(r, http.MethodDelete, uaUsersBase+"*", h.guarded(h.userDelete))
+	{{$mount}}(r, http.MethodPut, uaUsersBase+"*", h.guarded(h.userPut))
+
+	{{$mount}}(r, http.MethodGet, uaAPI+"/roles", h.guarded(h.listRoles, middleware.RequirePermission(domain.PermRoleRead)))
+	{{$mount}}(r, http.MethodPost, uaAPI+"/roles", h.guarded(h.createRole, middleware.RequirePermission(domain.PermRoleManage)))
+}
+
+// open needs a valid access token. Use it for routes that must work while a password change is pending.
+func (h *UserHandler) open(f http.HandlerFunc) http.Handler {
+	return middleware.Chain(f, middleware.Authenticate(h.svc))
+}
+
+// guarded needs a valid access token and no pending password change. Extra middleware, such as a
+// permission check, runs after those two.
+func (h *UserHandler) guarded(f http.HandlerFunc, extra ...func(http.Handler) http.Handler) http.Handler {
+	mws := append([]func(http.Handler) http.Handler{middleware.Authenticate(h.svc), middleware.RequirePasswordChanged}, extra...)
+	return middleware.Chain(f, mws...)
+}
+
+// ---------------------------------------------------------------- auth
+
+func (h *UserHandler) register(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		Name     string `json:"name"`
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}
+	if !h.decode(w, r, &b) {
+		return
+	}
+	ctx, cancel := h.ctx(r)
+	defer cancel()
+	u, err := h.svc.Register(ctx, b.Name, b.Email, b.Password)
+	if err != nil {
+		h.fail(w, err)
+		return
+	}
+	h.reply(w, http.StatusCreated, "created", uaUserView(u))
+}
+
+func (h *UserHandler) login(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}
+	if !h.decode(w, r, &b) {
+		return
+	}
+	ctx, cancel := h.ctx(r)
+	defer cancel()
+	t, err := h.svc.Login(ctx, b.Email, b.Password)
+	if err != nil {
+		h.fail(w, err)
+		return
+	}
+	h.reply(w, http.StatusOK, "ok", uaTokenView(t))
+}
+
+func (h *UserHandler) refresh(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		RefreshToken string `json:"refresh_token"`
+	}
+	if !h.decode(w, r, &b) {
+		return
+	}
+	ctx, cancel := h.ctx(r)
+	defer cancel()
+	t, err := h.svc.Refresh(ctx, b.RefreshToken)
+	if err != nil {
+		h.fail(w, err)
+		return
+	}
+	h.reply(w, http.StatusOK, "ok", uaTokenView(t))
+}
+
+func (h *UserHandler) logout(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		RefreshToken string `json:"refresh_token"`
+	}
+	if !h.decode(w, r, &b) {
+		return
+	}
+	ctx, cancel := h.ctx(r)
+	defer cancel()
+	if err := h.svc.Logout(ctx, b.RefreshToken); err != nil {
+		h.fail(w, err)
+		return
+	}
+	h.reply(w, http.StatusOK, "logged out", nil)
+}
+
+// oauth serves /auth/oauth/{provider}/login and /auth/oauth/{provider}/callback.
+func (h *UserHandler) oauth(w http.ResponseWriter, r *http.Request) {
+	parts := uaParts(r, uaOAuthBase)
+	if len(parts) != 2 {
+		h.notFound(w)
+		return
+	}
+	switch parts[1] {
+	case "login":
+		h.oauthStart(w, r, parts[0])
+	case "callback":
+		h.oauthCallback(w, r, parts[0])
+	default:
+		h.notFound(w)
+	}
+}
+
+// oauthStart sends the browser to the provider. The signed state is also stored in a cookie so
+// the callback can prove it comes from the browser that started the login.
+func (h *UserHandler) oauthStart(w http.ResponseWriter, r *http.Request, provider string) {
+	ctx, cancel := h.ctx(r)
+	defer cancel()
+	authURL, state, err := h.svc.OAuthStart(ctx, provider)
+	if err != nil {
+		h.fail(w, err)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     uaStateCookie,
+		Value:    state,
+		Path:     uaOAuthBase,
+		MaxAge:   600,
+		HttpOnly: true,
+		Secure:   r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
+		SameSite: http.SameSiteLaxMode, // Lax: the provider redirects back with a top-level GET
+	})
+	http.Redirect(w, r, authURL, http.StatusFound)
+}
+
+func (h *UserHandler) oauthCallback(w http.ResponseWriter, r *http.Request, provider string) {
+	q := r.URL.Query()
+	if q.Get("error") != "" {
+		h.reply(w, http.StatusBadRequest, "login was cancelled or denied by the provider", nil)
+		return
+	}
+	state := q.Get("state")
+	cookie, err := r.Cookie(uaStateCookie)
+	if err != nil || state == "" || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(state)) != 1 {
+		h.reply(w, http.StatusBadRequest, "invalid oauth state", nil)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{Name: uaStateCookie, Value: "", Path: uaOAuthBase, MaxAge: -1, HttpOnly: true})
+
+	ctx, cancel := h.ctx(r)
+	defer cancel()
+	t, err := h.svc.OAuthCallback(ctx, provider, q.Get("code"), state)
+	if err != nil {
+		h.fail(w, err)
+		return
+	}
+	h.reply(w, http.StatusOK, "ok", uaTokenView(t))
+}
+
+// ---------------------------------------------------------------- me
+
+func (h *UserHandler) me(w http.ResponseWriter, r *http.Request) {
+	p, _ := middleware.PrincipalFrom(r.Context())
+	ctx, cancel := h.ctx(r)
+	defer cancel()
+	u, err := h.svc.GetUser(ctx, p, p.UserID)
+	if err != nil {
+		h.fail(w, err)
+		return
+	}
+	h.reply(w, http.StatusOK, "ok", map[string]any{
+		"user": uaUserView(u), "permissions": p.Permissions, "must_change_password": p.MustChangePassword,
+	})
+}
+
+func (h *UserHandler) changePassword(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
+	}
+	if !h.decode(w, r, &b) {
+		return
+	}
+	p, _ := middleware.PrincipalFrom(r.Context())
+	ctx, cancel := h.ctx(r)
+	defer cancel()
+	t, err := h.svc.ChangePassword(ctx, p, b.CurrentPassword, b.NewPassword)
+	if err != nil {
+		h.fail(w, err)
+		return
+	}
+	h.reply(w, http.StatusOK, "password changed; use the new tokens", uaTokenView(t))
+}
+
+// ---------------------------------------------------------------- users
+
+func (h *UserHandler) listUsers(w http.ResponseWriter, r *http.Request) {
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	p, _ := middleware.PrincipalFrom(r.Context())
+	ctx, cancel := h.ctx(r)
+	defer cancel()
+	users, err := h.svc.ListUsers(ctx, p, limit, offset)
+	if err != nil {
+		h.fail(w, err)
+		return
+	}
+	out := make([]uaUser, 0, len(users))
+	for _, u := range users {
+		out = append(out, uaUserView(u))
+	}
+	h.reply(w, http.StatusOK, "ok", out)
+}
+
+// userGet serves GET /users/{id}.
+func (h *UserHandler) userGet(w http.ResponseWriter, r *http.Request) {
+	parts := uaParts(r, uaUsersBase)
+	if len(parts) != 1 {
+		h.notFound(w)
+		return
+	}
+	p, _ := middleware.PrincipalFrom(r.Context())
+	ctx, cancel := h.ctx(r)
+	defer cancel()
+	u, err := h.svc.GetUser(ctx, p, parts[0])
+	if err != nil {
+		h.fail(w, err)
+		return
+	}
+	h.reply(w, http.StatusOK, "ok", uaUserView(u))
+}
+
+// userDelete serves DELETE /users/{id} and DELETE /users/{id}/roles/{role}.
+func (h *UserHandler) userDelete(w http.ResponseWriter, r *http.Request) {
+	parts := uaParts(r, uaUsersBase)
+	p, _ := middleware.PrincipalFrom(r.Context())
+	ctx, cancel := h.ctx(r)
+	defer cancel()
+	switch {
+	case len(parts) == 1:
+		if err := h.svc.DeleteUser(ctx, p, parts[0]); err != nil {
+			h.fail(w, err)
+			return
+		}
+		h.reply(w, http.StatusOK, "user deleted", nil)
+	case len(parts) == 3 && parts[1] == "roles":
+		if err := h.svc.RevokeRole(ctx, p, parts[0], parts[2]); err != nil {
+			h.fail(w, err)
+			return
+		}
+		h.reply(w, http.StatusOK, "role revoked", nil)
+	default:
+		h.notFound(w)
+	}
+}
+
+// userPut serves PUT /users/{id}/roles/{role}.
+func (h *UserHandler) userPut(w http.ResponseWriter, r *http.Request) {
+	parts := uaParts(r, uaUsersBase)
+	if len(parts) != 3 || parts[1] != "roles" {
+		h.notFound(w)
+		return
+	}
+	p, _ := middleware.PrincipalFrom(r.Context())
+	ctx, cancel := h.ctx(r)
+	defer cancel()
+	if err := h.svc.AssignRole(ctx, p, parts[0], parts[2]); err != nil {
+		h.fail(w, err)
+		return
+	}
+	h.reply(w, http.StatusOK, "role assigned", nil)
+}
+
+// ---------------------------------------------------------------- roles
+
+func (h *UserHandler) listRoles(w http.ResponseWriter, r *http.Request) {
+	p, _ := middleware.PrincipalFrom(r.Context())
+	ctx, cancel := h.ctx(r)
+	defer cancel()
+	roles, err := h.svc.ListRoles(ctx, p)
+	if err != nil {
+		h.fail(w, err)
+		return
+	}
+	out := make([]uaRole, 0, len(roles))
+	for _, role := range roles {
+		out = append(out, uaRoleView(role))
+	}
+	h.reply(w, http.StatusOK, "ok", out)
+}
+
+func (h *UserHandler) createRole(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		Name        string   `json:"name"`
+		Description string   `json:"description"`
+		Permissions []string `json:"permissions"`
+	}
+	if !h.decode(w, r, &b) {
+		return
+	}
+	p, _ := middleware.PrincipalFrom(r.Context())
+	ctx, cancel := h.ctx(r)
+	defer cancel()
+	role, err := h.svc.CreateRole(ctx, p, b.Name, b.Description, b.Permissions)
+	if err != nil {
+		h.fail(w, err)
+		return
+	}
+	h.reply(w, http.StatusCreated, "created", uaRoleView(role))
+}
+
+// ---------------------------------------------------------------- plumbing
+
+func (h *UserHandler) ctx(r *http.Request) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(r.Context(), 10*time.Second)
+}
+
+func (h *UserHandler) decode(w http.ResponseWriter, r *http.Request, v any) bool {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(v); err != nil {
+		h.reply(w, http.StatusBadRequest, "invalid request body", nil)
+		return false
+	}
+	return true
+}
+
+func (h *UserHandler) reply(w http.ResponseWriter, code int, message string, data any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(dto.Response{Code: code, Message: message, Data: data})
+}
+
+func (h *UserHandler) notFound(w http.ResponseWriter) {
+	h.reply(w, http.StatusNotFound, "not found", nil)
+}
+
+// fail maps domain errors to HTTP statuses. Anything else is logged and shown as a plain 500.
+func (h *UserHandler) fail(w http.ResponseWriter, err error) {
+	code, msg := http.StatusInternalServerError, "internal error"
+	switch {
+	case errors.Is(err, domain.ErrNotFound):
+		code, msg = http.StatusNotFound, err.Error()
+	case errors.Is(err, domain.ErrInvalid):
+		code, msg = http.StatusBadRequest, err.Error()
+	case errors.Is(err, domain.ErrEmailTaken), errors.Is(err, domain.ErrRoleExists):
+		code, msg = http.StatusConflict, err.Error()
+	case errors.Is(err, domain.ErrInvalidCredentials), errors.Is(err, domain.ErrUnauthenticated):
+		code, msg = http.StatusUnauthorized, err.Error()
+	case errors.Is(err, domain.ErrForbidden):
+		code, msg = http.StatusForbidden, err.Error()
+	case errors.Is(err, domain.ErrUnavailable):
+		code, msg = http.StatusServiceUnavailable, err.Error()
+	default:
+		log.Printf("user: %v", err)
+	}
+	if code == http.StatusUnauthorized {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+	}
+	h.reply(w, code, msg, nil)
+}
+
+// uaParts returns the path segments after base: "/api/v1/users/42/roles/admin" gives
+// ["42", "roles", "admin"]. Path parameters are read here, not through the framework, so the
+// handler does not depend on which one the project uses.
+func uaParts(r *http.Request, base string) []string {
+	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, base), "/")
+	if rest == "" {
+		return nil
+	}
+	return strings.Split(rest, "/")
+}
+
+// ---------------------------------------------------------------- JSON views
+
+type uaUser struct {
+	ID            string   `json:"id"`
+	Name          string   `json:"name"`
+	Email         string   `json:"email"`
+	Status        string   `json:"status"`
+	Roles         []string `json:"roles"`
+	EmailVerified bool     `json:"email_verified"`
+	CreatedAt     string   `json:"created_at"`
+	UpdatedAt     string   `json:"updated_at"`
+	LastLoginAt   string   `json:"last_login_at,omitempty"`
+}
+
+func uaUserView(u domain.User) uaUser {
+	v := uaUser{
+		ID: u.ID, Name: u.Name, Email: u.Email, Status: u.Status, Roles: u.Roles,
+		EmailVerified: u.EmailVerifiedAt != nil,
+		CreatedAt:     u.CreatedAt.UTC().Format(time.RFC3339),
+		UpdatedAt:     u.UpdatedAt.UTC().Format(time.RFC3339),
+	}
+	if v.Roles == nil {
+		v.Roles = []string{}
+	}
+	if u.LastLoginAt != nil {
+		v.LastLoginAt = u.LastLoginAt.UTC().Format(time.RFC3339)
+	}
+	return v
+}
+
+type uaRole struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	IsSystem    bool     `json:"is_system"`
+	Permissions []string `json:"permissions"`
+}
+
+func uaRoleView(r domain.Role) uaRole {
+	v := uaRole{ID: r.ID, Name: r.Name, Description: r.Description, IsSystem: r.IsSystem, Permissions: r.Permissions}
+	if v.Permissions == nil {
+		v.Permissions = []string{}
+	}
+	return v
+}
+
+type uaTokens struct {
+	AccessToken        string `json:"access_token"`
+	RefreshToken       string `json:"refresh_token"`
+	ExpiresIn          int64  `json:"expires_in"`
+	TokenType          string `json:"token_type"`
+	MustChangePassword bool   `json:"must_change_password"`
+}
+
+func uaTokenView(t core.Tokens) uaTokens {
+	return uaTokens{
+		AccessToken: t.AccessToken, RefreshToken: t.RefreshToken, ExpiresIn: t.ExpiresIn,
+		TokenType: "Bearer", MustChangePassword: t.MustChangePassword,
+	}
+}

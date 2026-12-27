@@ -1,10 +1,10 @@
-package core
+package {{.U.CorePkg}}
 
 import (
 	"context"
 	"time"
 
-	"{{.ModulePath}}/user_svc/domain"
+	domain "{{.U.DomainImp}}"
 )
 
 // Store is the persistence port, implemented in the repository package.

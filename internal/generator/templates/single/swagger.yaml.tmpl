@@ -25,7 +25,163 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Response"
+{{- if .UserFeature}}
+  /api/v1/auth/register:
+    post:
+      summary: Register an account
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, email, password]
+              properties:
+                name: { type: string }
+                email: { type: string }
+                password: { type: string, minLength: 8, maxLength: 72 }
+      responses: { "201": { description: Created }, "400": { description: Invalid input }, "409": { description: Email already registered } }
+  /api/v1/auth/login:
+    post:
+      summary: Log in. The seeded admin is admin@example.com / admin and must change its password first.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string }
+                password: { type: string }
+      responses: { "200": { description: Token pair }, "401": { description: Invalid email or password } }
+  /api/v1/auth/refresh:
+    post:
+      summary: Exchange a refresh token for a new pair (the old refresh token is revoked)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refresh_token]
+              properties:
+                refresh_token: { type: string }
+      responses: { "200": { description: Token pair }, "401": { description: Invalid, expired or already used } }
+  /api/v1/auth/logout:
+    post:
+      summary: Revoke a refresh token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refresh_token]
+              properties:
+                refresh_token: { type: string }
+      responses: { "200": { description: Logged out } }
+  /api/v1/auth/oauth/{provider}/login:
+    get:
+      summary: Start OAuth login (google or github). Redirects the browser to the provider.
+      parameters:
+        - { name: provider, in: path, required: true, schema: { type: string, enum: [google, github] } }
+      responses: { "302": { description: Redirect to the provider }, "400": { description: Provider not enabled } }
+  /api/v1/auth/oauth/{provider}/callback:
+    get:
+      summary: OAuth redirect target. Returns our token pair.
+      parameters:
+        - { name: provider, in: path, required: true, schema: { type: string } }
+        - { name: code, in: query, schema: { type: string } }
+        - { name: state, in: query, schema: { type: string } }
+      responses: { "200": { description: Token pair }, "400": { description: Invalid state }, "401": { description: Provider login failed } }
+  /api/v1/me:
+    get:
+      summary: Current user and permissions
+      security: [{ bearerAuth: [] }]
+      responses: { "200": { description: Current user } }
+  /api/v1/me/password:
+    post:
+      summary: Change password. Ends all sessions and returns new tokens.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [new_password]
+              properties:
+                current_password: { type: string }
+                new_password: { type: string, minLength: 8, maxLength: 72 }
+      responses: { "200": { description: New token pair }, "400": { description: Invalid input } }
+  /api/v1/users:
+    get:
+      summary: List users (needs user:list)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, default: 20, maximum: 100 } }
+        - { name: offset, in: query, schema: { type: integer, default: 0 } }
+      responses: { "200": { description: Users }, "403": { description: Permission denied } }
+  /api/v1/users/{id}:
+    get:
+      summary: Get a user (yourself, or any user with user:read)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { "200": { description: User }, "403": { description: Permission denied }, "404": { description: Not found } }
+    delete:
+      summary: Soft-delete a user (needs user:delete)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { "200": { description: Deleted }, "404": { description: Not found } }
+  /api/v1/users/{id}/roles/{role}:
+    put:
+      summary: Assign a role (needs role:assign)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: role, in: path, required: true, schema: { type: string } }
+      responses: { "200": { description: Role assigned } }
+    delete:
+      summary: Revoke a role (needs role:assign)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: role, in: path, required: true, schema: { type: string } }
+      responses: { "200": { description: Role revoked } }
+  /api/v1/roles:
+    get:
+      summary: List roles (needs role:read)
+      security: [{ bearerAuth: [] }]
+      responses: { "200": { description: Roles } }
+    post:
+      summary: Create a role (needs role:manage)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+                description: { type: string }
+                permissions:
+                  type: array
+                  items: { type: string, enum: [user:list, user:read, user:delete, role:read, role:manage, role:assign] }
+      responses: { "201": { description: Created }, "409": { description: Role already exists } }
+{{- end}}
 components:
+{{- if .UserFeature}}
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+{{- end}}
   schemas:
     Response:
       type: object

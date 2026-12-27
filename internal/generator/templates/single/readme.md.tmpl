@@ -80,5 +80,48 @@ seed data are in `{{.L.DB}}/migrations`; deletes are soft (`deleted_at`).
 The init migration is the same one the microservice `user_svc` uses: `users`, `roles`, `permissions`,
 `role_permissions`, `user_roles`, `refresh_tokens`, `oauth_providers`, `user_identities` and `audit_logs`, and the
 seed adds the `admin` and `user` roles, their permissions, the Google and GitHub provider rows and the default
-administrator. This project ships the schema only; sign-in and access-control code is not generated here.
+administrator.{{if not .UserFeature}} The user module (sign-in, roles, middleware) is generated only when the project has a
+database and the REST transport; this one has the schema only.{{end}}
+{{- if .UserFeature}}
+
+## Accounts and access control
+
+The user module is built in and uses the same code as `user_svc` in the microservice concept:
+
+| Part | Where |
+|---|---|
+| model | `{{.UL.Domain}}/user.go` (users, roles, permissions, principal, errors) |
+| core | `{{.UL.Core}}/user_*.go` (registration, login with lockout, refresh-token rotation, ACL, OAuth) |
+| repository | `{{.UL.Repo}}/user.go` ({{if eq .DB "mongodb"}}MongoDB{{else}}{{.DB}}{{end}}, soft deletes, audit log) |
+| handler | `{{.UL.Handler}}/user.go` |
+| middleware | `{{.L.Middleware}}/auth.go` (`Authenticate`, `RequirePasswordChanged`, `RequirePermission`, `SecureHeaders`, `Chain`) |
+
+Endpoints (all under `/api/v1`, documented in `swagger.yaml`):
+
+| Method and path | Access |
+|---|---|
+| `POST /auth/register`, `/auth/login`, `/auth/refresh`, `/auth/logout` | public |
+| `GET /auth/oauth/{provider}/login`, `/auth/oauth/{provider}/callback` | public (Google, GitHub) |
+| `GET /me`, `POST /me/password` | signed in, also while a password change is pending |
+| `GET /users` | `user:list` |
+| `GET /users/{id}` | yourself, or `user:read` |
+| `DELETE /users/{id}` | `user:delete` |
+| `GET /roles`, `POST /roles` | `role:read`, `role:manage` |
+| `PUT` and `DELETE /users/{id}/roles/{role}` | `role:assign` |
+
+Set `JWT_SECRET` (at least 32 characters) in `.env`; the server refuses to start without it. The seeded
+administrator is `admin@example.com` / `admin` and must change the password at first sign-in: until then every route
+except `/me` and `/me/password` answers 403. OAuth providers stay disabled until you set their client id and secret.
+
+To protect your own routes, wrap a `net/http` handler with the middleware and attach it with `Mount`, which works with
+every framework:
+
+```go
+httpx.Mount(r, http.MethodGet, "/api/v1/reports", middleware.Chain(handler,
+    middleware.Authenticate(userSvc), middleware.RequirePasswordChanged, middleware.RequirePermission("report:read")))
+```
+
+The module handlers made with `-m` use the framework's own routing and are public until you wrap them this way
+or add the framework's middleware yourself. New permissions go in `{{.UL.Domain}}/user.go` and in a migration.
+{{- end}}
 {{- end}}

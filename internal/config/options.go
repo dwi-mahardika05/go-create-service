@@ -67,6 +67,14 @@ var goFileSuffixes = map[string]bool{
 	"riscv": true, "riscv64": true, "s390": true, "s390x": true, "sparc": true, "sparc64": true, "wasm": true,
 }
 
+// reservedModuleNames would collide with types and helpers of the built-in user module (User,
+// Role, Principal, Identity, RefreshToken, AuditEntry and the token/provider/audit/permission
+// storage types), so a generated module cannot use them.
+var reservedModuleNames = map[string]bool{
+	"user": true, "role": true, "principal": true, "identity": true, "refresh_token": true,
+	"audit_entry": true, "token": true, "provider": true, "audit": true, "permission": true,
+}
+
 // MaxModuleNameLen keeps generated table and index names inside database identifier limits.
 const MaxModuleNameLen = 40
 
@@ -85,6 +93,9 @@ func ValidModuleName(s string) error {
 		return fmt.Errorf("module name is too long (%d characters, maximum %d)", len(s), MaxModuleNameLen)
 	case !moduleRe.MatchString(s):
 		return fmt.Errorf("module name %q is invalid: use lowercase letters, digits and single _ separators, starting with a letter (for example order_item)", s)
+	}
+	if reservedModuleNames[s] {
+		return fmt.Errorf("module name %q is taken by the built-in user module (accounts, roles, sessions); choose another name", s)
 	}
 	if i := strings.LastIndex(s, "_"); i >= 0 && goFileSuffixes[s[i+1:]] {
 		return fmt.Errorf("module name %q must not end in _%s: the Go tool treats files named *_%s.go specially", s, s[i+1:], s[i+1:])

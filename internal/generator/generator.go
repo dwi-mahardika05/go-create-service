@@ -41,6 +41,30 @@ type Data struct {
 	Pkg string
 	// AdminPasswordHash is a fresh bcrypt hash of the default admin password, used by seed migrations.
 	AdminPasswordHash string
+
+	// UserFeature is true when a single service gets the built-in user module (accounts, roles,
+	// sessions, OAuth): it needs a database and the REST transport.
+	UserFeature bool
+	// U holds the package names and import paths the shared user templates (micro/user/*) are
+	// rendered with, for both concepts. UL is the directory layout of the single-service user module.
+	U  UserPaths
+	UL ModuleLayout
+}
+
+// UserPaths is where the parts of the user module live, so the same templates serve
+// user_svc in the microservice concept and the built-in user module of a single service.
+type UserPaths struct {
+	DomainPkg, DomainImp string
+	CorePkg, CoreImp     string
+	RepoPkg, RepoImp     string
+	HandlerPkg           string
+	HandlerImp           string
+	MiddlewareImp        string
+	DtoImp               string
+	RouterImp            string
+	BreakerImp           string
+	// Embedded is true when the handler lives in the router package and can use Router and Mount directly.
+	Embedded bool
 }
 
 // DefaultAdminPassword is the password of the seeded admin account. It must be changed at first login.
@@ -75,6 +99,15 @@ func newData(o config.Options) (Data, error) {
 		}
 		d.AdminPasswordHash = string(h)
 	}
+	if o.Concept == config.ConceptMicroservice {
+		mp := d.ModulePath + "/user_svc"
+		d.U = UserPaths{
+			DomainPkg: "domain", DomainImp: mp + "/domain",
+			CorePkg: "core", CoreImp: mp + "/core",
+			RepoPkg: "repository", RepoImp: mp + "/repository",
+			BreakerImp: mp + "/breaker",
+		}
+	}
 	if o.Concept == config.ConceptSingle {
 		l, err := layoutFor(o.Name, o.Layout)
 		if err != nil {
@@ -84,6 +117,23 @@ func newData(o config.Options) (Data, error) {
 		d.MainPkg = "."
 		if strings.HasPrefix(l.Main, "cmd/") {
 			d.MainPkg = "./" + path.Dir(l.Main)
+		}
+		d.UserFeature = d.DB != "" && d.REST
+		if d.UserFeature {
+			ml, err := moduleLayout(o.Layout, "user")
+			if err != nil {
+				return d, err
+			}
+			d.UL = ml
+			imp := func(dir string) string { return d.ModulePath + "/" + dir }
+			d.U = UserPaths{
+				DomainPkg: path.Base(ml.Domain), DomainImp: imp(ml.Domain),
+				CorePkg: path.Base(ml.Core), CoreImp: imp(ml.Core),
+				RepoPkg: path.Base(ml.Repo), RepoImp: imp(ml.Repo),
+				HandlerPkg: path.Base(ml.Handler), HandlerImp: imp(ml.Handler),
+				MiddlewareImp: imp(l.Middleware), DtoImp: imp(ml.Dto), RouterImp: imp(ml.Router),
+				BreakerImp: imp(l.Breaker), Embedded: ml.Embedded,
+			}
 		}
 	}
 	return d, nil
@@ -215,6 +265,11 @@ func printNext(o config.Options, proj string, needsProto bool) {
 		fmt.Println("  docker compose up -d")
 	}
 	fmt.Println("  make run")
+	if o.Concept == config.ConceptSingle && o.Database != config.DBNone && o.Has(config.TransportREST) {
+		fmt.Println("\nAccounts and access control are built in. Before running:")
+		fmt.Println("  - set JWT_SECRET in .env (at least 32 characters; the server will not start without it)")
+		fmt.Println("  - sign in as admin@example.com / admin, then change the password (POST /api/v1/me/password)")
+	}
 	if o.Concept == config.ConceptSingle {
 		fmt.Println("\nAdd a module later (model, core, handler, repository) from inside the project:")
 		fmt.Println("  go-create-service -m <module_name>")

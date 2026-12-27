@@ -1,4 +1,4 @@
-package core
+package {{.U.CorePkg}}
 
 import (
 	"context"
@@ -6,7 +6,7 @@ import (
 
 	"github.com/google/uuid"
 
-	"{{.ModulePath}}/user_svc/domain"
+	domain "{{.U.DomainImp}}"
 )
 
 func require(p domain.Principal, permission string) error {

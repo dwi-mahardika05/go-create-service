@@ -1,4 +1,4 @@
-package core
+package {{.U.CorePkg}}
 
 import (
 	"context"
@@ -15,8 +15,8 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/oauth2"
 
-	"{{.ModulePath}}/user_svc/breaker"
-	"{{.ModulePath}}/user_svc/domain"
+	"{{.U.BreakerImp}}"
+	domain "{{.U.DomainImp}}"
 )
 
 const oauthStateAudience = "oauth-state"
@@ -43,7 +43,7 @@ func (s *Service) oauthConfig(ctx context.Context, code string) (*oauth2.Config,
 }
 
 // OAuthStart returns the URL to send the browser to and a signed, short-lived state value.
-// The gateway also puts the state in a cookie and compares it on callback, which binds the
+// The HTTP handler also puts the state in a cookie and compares it on callback, which binds the
 // login to the browser that started it (protection against login CSRF).
 func (s *Service) OAuthStart(ctx context.Context, provider string) (authURL, state string, err error) {
 	cfg, _, err := s.oauthConfig(ctx, provider)

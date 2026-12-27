@@ -1,6 +1,9 @@
 package {{pkg .L.Config}}
 
 import (
+{{- if .UserFeature}}
+	"errors"
+{{- end}}
 	"fmt"
 	"os"
 	"strconv"
@@ -8,6 +11,15 @@ import (
 
 	"github.com/joho/godotenv"
 )
+
+{{- if .UserFeature}}
+
+// OAuthClient holds the credentials of one OAuth provider. A provider without them stays disabled.
+type OAuthClient struct {
+	ClientID     string
+	ClientSecret string
+}
+{{- end}}
 
 // Config is read from environment variables (a .env file is loaded if present).
 type Config struct {
@@ -36,6 +48,16 @@ type Config struct {
 	RedisPassword string
 	RedisDB       int
 {{- end}}
+{{- if .UserFeature}}
+
+	// Accounts and sign-in (the user module).
+	JWTSecret     string
+	JWTIssuer     string
+	AccessTTL     time.Duration
+	RefreshTTL    time.Duration
+	PublicBaseURL string                // browser-facing URL of this server, used to build OAuth redirect URLs
+	OAuth         map[string]OAuthClient // credentials per provider code ("google", "github")
+{{- end}}
 }
 
 func Load() (*Config, error) {
@@ -48,6 +70,20 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+{{- if .UserFeature}}
+	secret := os.Getenv("JWT_SECRET")
+	if len(secret) < 32 {
+		return nil, errors.New("JWT_SECRET must be set and at least 32 characters long")
+	}
+	access, err := getenvDuration("ACCESS_TOKEN_TTL", 15*time.Minute)
+	if err != nil {
+		return nil, err
+	}
+	refresh, err := getenvDuration("REFRESH_TOKEN_TTL", 30*24*time.Hour)
+	if err != nil {
+		return nil, err
+	}
+{{- end}}
 	return &Config{
 		AppName:         getenv("APP_NAME", "{{.Name}}"),
 		ShutdownTimeout: timeout,
@@ -73,6 +109,17 @@ func Load() (*Config, error) {
 		RedisAddr:     getenv("REDIS_ADDR", "localhost:6379"),
 		RedisPassword: getenv("REDIS_PASSWORD", ""),
 		RedisDB:       getenvInt("REDIS_DB", 0),
+{{- end}}
+{{- if .UserFeature}}
+		JWTSecret:     secret,
+		JWTIssuer:     getenv("JWT_ISSUER", "{{.Name}}"),
+		AccessTTL:     access,
+		RefreshTTL:    refresh,
+		PublicBaseURL: getenv("PUBLIC_BASE_URL", "http://localhost:"+getenv("HTTP_PORT", "8080")),
+		OAuth: map[string]OAuthClient{
+			"google": {ClientID: os.Getenv("OAUTH_GOOGLE_CLIENT_ID"), ClientSecret: os.Getenv("OAUTH_GOOGLE_CLIENT_SECRET")},
+			"github": {ClientID: os.Getenv("OAUTH_GITHUB_CLIENT_ID"), ClientSecret: os.Getenv("OAUTH_GITHUB_CLIENT_SECRET")},
+		},
 {{- end}}
 	}, nil
 }

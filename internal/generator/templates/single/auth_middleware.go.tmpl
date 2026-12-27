@@ -1,0 +1,118 @@
+package {{pkg .L.Middleware}}
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"strings"
+
+	domain "{{.U.DomainImp}}"
+	dto "{{.U.DtoImp}}"
+)
+
+// Authenticator verifies an access token and returns the caller with the roles and permissions
+// it holds right now. The user service in the core package implements it.
+type Authenticator interface {
+	Authenticate(ctx context.Context, accessToken string) (domain.Principal, error)
+}
+
+type principalKey struct{}
+
+// PrincipalFrom returns the authenticated caller. It is set by Authenticate.
+func PrincipalFrom(ctx context.Context) (domain.Principal, bool) {
+	p, ok := ctx.Value(principalKey{}).(domain.Principal)
+	return p, ok
+}
+
+// Chain wraps h with mws. The first middleware listed is the outermost, so it runs first.
+//
+// These are plain net/http middleware. Mount a protected route with them like this, which works
+// with every framework:
+//
+//	httpx.Mount(r, http.MethodGet, "/api/v1/reports", middleware.Chain(handler,
+//		middleware.Authenticate(auth), middleware.RequirePasswordChanged, middleware.RequirePermission("report:read")))
+func Chain(h http.Handler, mws ...func(http.Handler) http.Handler) http.Handler {
+	for i := len(mws) - 1; i >= 0; i-- {
+		h = mws[i](h)
+	}
+	return h
+}
+
+// Authenticate requires "Authorization: Bearer <access token>" and stores the principal in the
+// request context. Suspensions and role changes apply immediately because the principal is
+// loaded from the database on every request, not read from the token.
+func Authenticate(a Authenticator) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+			if !ok || token == "" {
+				deny(w, http.StatusUnauthorized, "missing bearer token")
+				return
+			}
+			p, err := a.Authenticate(r.Context(), token)
+			switch {
+			case errors.Is(err, domain.ErrUnauthenticated):
+				deny(w, http.StatusUnauthorized, "invalid or expired token")
+				return
+			case err != nil:
+				log.Printf("authenticate: %v", err)
+				deny(w, http.StatusServiceUnavailable, "authentication service unavailable")
+				return
+			}
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, p)))
+		})
+	}
+}
+
+// RequirePasswordChanged blocks accounts that still have to change their initial password (for
+// example the seeded admin). Apply it to every route except /me and /me/password. It must run
+// after Authenticate.
+func RequirePasswordChanged(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if p, ok := PrincipalFrom(r.Context()); ok && p.MustChangePassword {
+			deny(w, http.StatusForbidden, "password change required: POST /api/v1/me/password")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// RequirePermission rejects callers that lack the permission. It must run after Authenticate.
+// The user service checks its own permissions again, so for user routes this is an early exit.
+func RequirePermission(permission string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			p, ok := PrincipalFrom(r.Context())
+			if !ok {
+				deny(w, http.StatusUnauthorized, "not authenticated")
+				return
+			}
+			if !p.Can(permission) {
+				deny(w, http.StatusForbidden, "permission denied")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// SecureHeaders adds a few conservative response headers.
+func SecureHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func deny(w http.ResponseWriter, code int, msg string) {
+	if code == http.StatusUnauthorized {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(dto.Response{Code: code, Message: msg})
+}

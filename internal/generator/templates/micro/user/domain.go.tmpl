@@ -1,4 +1,4 @@
-package domain
+package {{.U.DomainPkg}}
 
 import (
 	"errors"
@@ -18,7 +18,7 @@ const (
 )
 
 // Permissions. They are seeded into the permissions table by the seed migration and must
-// stay in sync with it and with gateway/security/auth.go.
+// stay in sync with it and with every middleware that checks them.
 const (
 	PermUserList   = "user:list"   // list all users
 	PermUserRead   = "user:read"   // read any user (everyone can read themselves)
