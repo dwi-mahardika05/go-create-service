@@ -58,7 +58,7 @@ From the project root (or any folder inside it):
 go-create-service -m order_item
 ```
 
-The name uses lowercase letters, digits and `_` only (no spaces, no hyphens). It adds model, core and
+The name uses lowercase letters, digits, `_` or `-` (no spaces); `-` becomes `_` in file and table names. It adds model, core and
 repository files named after the module{{if .REST}}, a REST handler{{end}}{{if .DB}} and a migration for its table{{end}},
 in the folders of the `{{.Layout}}` layout. Nothing existing is overwritten, and the command prints the few
 lines to add to `{{.L.Server}}/server.go` to wire the module in.

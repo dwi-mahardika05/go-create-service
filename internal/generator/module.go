@@ -164,6 +164,8 @@ func plural(s string) string {
 // RunModule adds a module (model, core, repository and, with a REST transport, a handler)
 // to the single-service project that contains startDir.
 func RunModule(startDir, name string) error {
+	// Go file names, identifiers and table names use "_"; the REST route turns it back into "-".
+	name = strings.ReplaceAll(name, "-", "_")
 	if err := config.ValidModuleName(name); err != nil {
 		return err
 	}

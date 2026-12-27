@@ -48,7 +48,7 @@ func run() error {
 	fs.BoolVar(&tidy, "tidy", true, "run go mod tidy when the project has no protobuf step")
 	fs.BoolVar(&plain, "plain", false, "numbered text prompts instead of arrow-key menus (automatic in Git Bash/mintty)")
 	fs.StringVar(&o.KitPath, "kit-path", os.Getenv("GO_PAW_KIT"), "local go-paw-kit folder, adds a replace directive (default: $GO_PAW_KIT)")
-	fs.StringVar(&module, "m", "", "add a module to the current single-service project: -m order_item (lowercase letters, digits and _; no spaces)")
+	fs.StringVar(&module, "m", "", "add a module to the current single-service project: -m order_item (lowercase letters, digits, _ or -; no spaces)")
 	fs.StringVar(&module, "module", "", "same as -m")
 	fs.Usage = func() {
 		fmt.Fprint(os.Stderr, "go-create-service: Go backend project generator\n\n"+

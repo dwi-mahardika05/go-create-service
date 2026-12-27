@@ -215,9 +215,9 @@ func Fill(o *config.Options, provided map[string]bool) error {
 	}
 
 	if !provided["name"] {
-		o.Name, err = input("Service name:", "Lowercase letters, digits and _ only. Spaces are converted to _.", "", func(s string) error {
+		o.Name, err = input("Service name:", "Lowercase letters, digits, _ and -. Spaces are converted to _.", "", func(s string) error {
 			if !config.ValidName(config.NormalizeName(s)) {
-				return fmt.Errorf("use lowercase letters, digits and _ (no hyphens), starting with a letter")
+				return fmt.Errorf("use lowercase letters, digits, _ and -, starting with a letter and not ending with -")
 			}
 			return nil
 		})
@@ -242,7 +242,7 @@ func Fill(o *config.Options, provided map[string]bool) error {
 
 	if !provided["repo"] {
 		o.Repo, err = input("Git repository (no http:// or https://, empty = use service name as module):",
-			"Example: gitlab.com/acme/orders. The last segment uses only lowercase letters, digits and _.", "", config.ValidRepo)
+			"Example: gitlab.com/acme/orders. The last segment uses lowercase letters, digits, _ and -.", "", config.ValidRepo)
 		if err != nil {
 			return err
 		}

@@ -39,10 +39,11 @@ var (
 	Databases  = []string{DBNone, DBPostgres, DBMySQL, DBMongo}
 )
 
-var nameRe = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
+var nameRe = regexp.MustCompile(`^[a-z]([a-z0-9_-]*[a-z0-9_])?$`)
 
-// ValidName reports whether s is an acceptable service name: lowercase letters,
-// digits and underscores only, starting with a letter.
+// ValidName reports whether s is an acceptable service name: lowercase letters, digits, "_"
+// and "-", starting with a letter and not ending with "-". Database and proto names, which
+// cannot contain "-", get "_" instead.
 func ValidName(s string) bool { return nameRe.MatchString(s) }
 
 // NormalizeName lowercases s and turns whitespace runs into a single underscore.
@@ -117,7 +118,7 @@ func ValidRepo(s string) error {
 	}
 	segs := strings.Split(s, "/")
 	if last := segs[len(segs)-1]; !nameRe.MatchString(last) {
-		return fmt.Errorf("last segment %q of the repository path must use only lowercase letters, digits and _", last)
+		return fmt.Errorf("last segment %q of the repository path must use only lowercase letters, digits, _ and -, starting with a letter", last)
 	}
 	return nil
 }
@@ -232,7 +233,7 @@ func (o Options) Validate() error {
 		return fmt.Errorf("concept must be one of %v", Concepts)
 	}
 	if !nameRe.MatchString(o.Name) {
-		return fmt.Errorf("service name %q must use only lowercase letters, digits and _ (spaces become _), starting with a letter", o.Name)
+		return fmt.Errorf("service name %q must use only lowercase letters, digits, _ and - (spaces become _), starting with a letter and not ending with -", o.Name)
 	}
 	if err := ValidRepo(o.Repo); err != nil {
 		return err
