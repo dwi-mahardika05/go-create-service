@@ -27,3 +27,12 @@ dist: clean
 
 clean:
 	rm -rf dist
+
+.PHONY: build-all install
+
+# Plain binaries for every OS in dist/ (no zip or tar needed).
+build-all:
+	bash build.sh
+
+install:
+	go install -trimpath .
