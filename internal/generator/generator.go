@@ -15,7 +15,7 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
-	"github.com/yourname/go-create-service/internal/config"
+	"gitlab.com/dwi.mahardika/go-create-service/internal/config"
 )
 
 //go:embed all:templates
@@ -37,6 +37,9 @@ type Data struct {
 	SOAP       bool
 	ProtoPkg   string
 	GoVersion  string
+	// KitVersion is required in go.mod; KitReplace, when set, points it at a local checkout.
+	KitVersion string
+	KitReplace string
 	// Pkg is the Go package name of the file being rendered (its directory name).
 	Pkg string
 	// AdminPasswordHash is a fresh bcrypt hash of the default admin password, used by seed migrations.
@@ -67,6 +70,12 @@ type UserPaths struct {
 	Embedded bool
 }
 
+// The shared kit that generated projects import.
+const (
+	KitModule  = "gitlab.com/pawbytes/go-paw-kit"
+	KitVersion = "v0.1.0"
+)
+
 // DefaultAdminPassword is the password of the seeded admin account. It must be changed at first login.
 const DefaultAdminPassword = "admin"
 
@@ -88,6 +97,14 @@ func newData(o config.Options) (Data, error) {
 		DBName:     strings.NewReplacer("-", "_").Replace(o.Name),
 		ProtoPkg:   strings.NewReplacer("-", "_").Replace(o.Name),
 		GoVersion:  GoVersion,
+		KitVersion: KitVersion,
+	}
+	if o.KitPath != "" {
+		abs, err := kitDir(o.KitPath)
+		if err != nil {
+			return d, err
+		}
+		d.KitReplace = abs
 	}
 	if o.Database != config.DBNone {
 		d.DB = o.Database
@@ -105,7 +122,7 @@ func newData(o config.Options) (Data, error) {
 			DomainPkg: "domain", DomainImp: mp + "/domain",
 			CorePkg: "core", CoreImp: mp + "/core",
 			RepoPkg: "repository", RepoImp: mp + "/repository",
-			BreakerImp: mp + "/breaker",
+			BreakerImp: KitModule + "/breaker",
 		}
 	}
 	if o.Concept == config.ConceptSingle {
@@ -132,11 +149,24 @@ func newData(o config.Options) (Data, error) {
 				RepoPkg: path.Base(ml.Repo), RepoImp: imp(ml.Repo),
 				HandlerPkg: path.Base(ml.Handler), HandlerImp: imp(ml.Handler),
 				MiddlewareImp: imp(l.Middleware), DtoImp: imp(ml.Dto), RouterImp: imp(ml.Router),
-				BreakerImp: imp(l.Breaker), Embedded: ml.Embedded,
+				BreakerImp: KitModule + "/breaker", Embedded: ml.Embedded,
 			}
 		}
 	}
 	return d, nil
+}
+
+// kitDir checks that p is a checkout of the kit and returns it as an absolute, slash path.
+func kitDir(p string) (string, error) {
+	abs, err := filepath.Abs(config.NativePath(p))
+	if err != nil {
+		return "", err
+	}
+	mod, err := os.ReadFile(filepath.Join(abs, "go.mod"))
+	if err != nil || !strings.Contains(string(mod), "module "+KitModule) {
+		return "", fmt.Errorf("--kit-path %q is not a checkout of %s", p, KitModule)
+	}
+	return filepath.ToSlash(abs), nil
 }
 
 func (d Data) funcs() template.FuncMap {

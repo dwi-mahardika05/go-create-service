@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 )
 
@@ -133,6 +134,21 @@ type Options struct {
 	Database   string
 	Redis      bool
 	OutDir     string // parent directory; the project is created in OutDir/Name
+	KitPath    string // optional local checkout of go-paw-kit, added as a replace directive
+}
+
+var msysDrive = regexp.MustCompile(`^/([a-zA-Z])(/|$)`)
+
+// NativePath turns a Git Bash path such as /d/work into D:/work on Windows. Git Bash converts
+// command line arguments by itself, but not text typed at a prompt.
+func NativePath(p string) string {
+	if runtime.GOOS != "windows" {
+		return p
+	}
+	if m := msysDrive.FindStringSubmatch(p); m != nil {
+		return strings.ToUpper(m[1]) + ":/" + p[len(m[0]):]
+	}
+	return p
 }
 
 // ProjectDir is the directory the project is generated into.
@@ -179,7 +195,7 @@ func (o *Options) Normalize() {
 	if o.Database == "" {
 		o.Database = DBNone
 	}
-	o.OutDir = strings.TrimSpace(o.OutDir)
+	o.OutDir = NativePath(strings.TrimSpace(o.OutDir))
 	if o.OutDir == "" {
 		o.OutDir = "."
 	}

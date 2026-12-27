@@ -10,9 +10,9 @@ import (
 	"github.com/AlecAivazis/survey/v2/terminal"
 	"github.com/manifoldco/promptui"
 
-	"github.com/yourname/go-create-service/internal/config"
-	"github.com/yourname/go-create-service/internal/generator"
-	"github.com/yourname/go-create-service/internal/prompt"
+	"gitlab.com/dwi.mahardika/go-create-service/internal/config"
+	"gitlab.com/dwi.mahardika/go-create-service/internal/generator"
+	"gitlab.com/dwi.mahardika/go-create-service/internal/prompt"
 )
 
 func main() {
@@ -32,6 +32,7 @@ func run() error {
 		transport string
 		tidy      bool
 		module    string
+		plain     bool
 	)
 	fs := flag.NewFlagSet("go-create-service", flag.ExitOnError)
 	fs.StringVar(&o.Concept, "concept", "", "single | microservice")
@@ -45,6 +46,8 @@ func run() error {
 	fs.BoolVar(&o.Redis, "redis", false, "include Redis cache")
 	fs.StringVar(&o.OutDir, "out", "", "parent output directory; the project is created in <out>/<name> (default: .)")
 	fs.BoolVar(&tidy, "tidy", true, "run go mod tidy when the project has no protobuf step")
+	fs.BoolVar(&plain, "plain", false, "numbered text prompts instead of arrow-key menus (automatic in Git Bash/mintty)")
+	fs.StringVar(&o.KitPath, "kit-path", os.Getenv("GO_PAW_KIT"), "local go-paw-kit folder, adds a replace directive (default: $GO_PAW_KIT)")
 	fs.StringVar(&module, "m", "", "add a module to the current single-service project: -m order_item (lowercase letters, digits and _; no spaces)")
 	fs.StringVar(&module, "module", "", "same as -m")
 	fs.Usage = func() {
@@ -81,6 +84,9 @@ func run() error {
 		provided["framework"] = true
 	}
 
+	if plain {
+		prompt.UsePlain()
+	}
 	if err := prompt.Fill(&o, provided); err != nil {
 		return err
 	}

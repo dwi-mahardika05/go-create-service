@@ -3,7 +3,7 @@ package generator
 import (
 	"fmt"
 
-	"github.com/yourname/go-create-service/internal/config"
+	"gitlab.com/dwi.mahardika/go-create-service/internal/config"
 )
 
 // Layout maps each architectural role to a directory for a given template.
@@ -22,8 +22,6 @@ type Layout struct {
 	Rest       string // REST handler for the hello example
 	Dto        string
 	Middleware string
-	Lifecycle  string
-	Breaker    string
 	// Derived from Router.
 	GraphQL string
 	WS      string
@@ -40,7 +38,6 @@ func layoutFor(name, kind string) (Layout, error) {
 			DB: "db", Repo: "repository", Cache: "cache", Redis: "external/redis",
 			Core: "core", Domain: "model", Router: "handler", Rest: "handler/hello",
 			Dto: "handler/dto", Middleware: "handler/middleware",
-			Lifecycle: "lifecycle", Breaker: "breaker",
 		}
 	case config.LayoutStandard:
 		l = Layout{
@@ -49,7 +46,6 @@ func layoutFor(name, kind string) (Layout, error) {
 			Cache: "internal/cache", Redis: "internal/redis", Core: "internal/service",
 			Domain: "internal/model", Router: "internal/transport", Rest: "internal/transport/hello",
 			Dto: "internal/transport/dto", Middleware: "internal/transport/middleware",
-			Lifecycle: "internal/lifecycle", Breaker: "internal/breaker",
 		}
 	case config.LayoutClean:
 		l = Layout{
@@ -58,7 +54,6 @@ func layoutFor(name, kind string) (Layout, error) {
 			Cache: "infrastructure/cache", Redis: "infrastructure/redis", Core: "usecase",
 			Domain: "domain", Router: "adapter", Rest: "adapter/hello",
 			Dto: "adapter/dto", Middleware: "adapter/middleware",
-			Lifecycle: "infrastructure/lifecycle", Breaker: "infrastructure/breaker",
 		}
 	case config.LayoutFeatureBased:
 		l = Layout{
@@ -67,7 +62,6 @@ func layoutFor(name, kind string) (Layout, error) {
 			Cache: "internal/shared/cache", Redis: "internal/shared/redis", Core: "internal/hello/app",
 			Domain: "internal/hello/domain", Router: "internal/shared/transport", Rest: "internal/hello/transport",
 			Dto: "internal/shared/transport/dto", Middleware: "internal/shared/transport/middleware",
-			Lifecycle: "internal/shared/lifecycle", Breaker: "internal/shared/breaker",
 		}
 	default:
 		return l, fmt.Errorf("unknown layout %q", kind)

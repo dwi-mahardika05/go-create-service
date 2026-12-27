@@ -1,3 +1,9 @@
 module {{.ModulePath}}
 
 go {{.GoVersion}}
+
+require gitlab.com/pawbytes/go-paw-kit {{.KitVersion}}
+{{- if .KitReplace}}
+
+replace gitlab.com/pawbytes/go-paw-kit => {{printf "%q" .KitReplace}}
+{{- end}}

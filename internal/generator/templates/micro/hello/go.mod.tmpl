@@ -5,3 +5,9 @@ go {{.GoVersion}}
 require {{.ModulePath}}/hello_svc/api v0.0.0
 
 replace {{.ModulePath}}/hello_svc/api => ./api
+
+require gitlab.com/pawbytes/go-paw-kit {{.KitVersion}}
+{{- if .KitReplace}}
+
+replace gitlab.com/pawbytes/go-paw-kit => {{printf "%q" .KitReplace}}
+{{- end}}

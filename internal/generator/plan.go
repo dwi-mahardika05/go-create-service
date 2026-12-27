@@ -1,7 +1,7 @@
 package generator
 
 import (
-	"github.com/yourname/go-create-service/internal/config"
+	"gitlab.com/dwi.mahardika/go-create-service/internal/config"
 )
 
 func singlePlan(d Data) []entry {
@@ -19,10 +19,6 @@ func singlePlan(d Data) []entry {
 		{"single/Makefile.tmpl", "Makefile"},
 		{"single/readme.md.tmpl", "readme.md"},
 	}
-	p = append(p,
-		entry{"common/lifecycle.go.tmpl", L.Lifecycle + "/lifecycle.go"},
-		entry{"common/breaker.go.tmpl", L.Breaker + "/breaker.go"},
-	)
 	if d.HTTP {
 		p = append(p,
 			entry{"single/router_" + d.Framework + ".go.tmpl", L.Router + "/router.go"},
@@ -127,8 +123,6 @@ func microPlan(d Data) []entry {
 		{"micro/hello/handler.go.tmpl", "hello_svc/handler/handler.go"},
 		{"micro/hello/server.go.tmpl", "hello_svc/server/server.go"},
 		{"common/grpcserver.go.tmpl", "hello_svc/server/grpc.go"},
-		{"common/lifecycle.go.tmpl", "hello_svc/lifecycle/lifecycle.go"},
-		{"common/breaker.go.tmpl", "hello_svc/breaker/breaker.go"},
 
 		// user_svc: owns its contract in user_svc/api
 		{"micro/user/go.mod.tmpl", "user_svc/go.mod"},
@@ -146,8 +140,6 @@ func microPlan(d Data) []entry {
 		{"micro/user/interceptor.go.tmpl", "user_svc/handler/interceptor.go"},
 		{"micro/user/server.go.tmpl", "user_svc/server/server.go"},
 		{"common/grpcserver.go.tmpl", "user_svc/server/grpc.go"},
-		{"common/lifecycle.go.tmpl", "user_svc/lifecycle/lifecycle.go"},
-		{"common/breaker.go.tmpl", "user_svc/breaker/breaker.go"},
 		{"micro/user/db_" + dbKind(d) + ".go.tmpl", "user_svc/db/db.go"},
 		{"micro/user/repository_" + dbKind(d) + ".go.tmpl", "user_svc/repository/store.go"},
 
@@ -164,8 +156,6 @@ func microPlan(d Data) []entry {
 		{"micro/gateway/swagger.yaml.tmpl", "gateway/swagger.yaml"},
 		{"micro/gateway/swagger-ui.html.tmpl", "gateway/static/swagger-ui/index.html"},
 		{"micro/gateway/env.example.tmpl", "gateway/.env.example"},
-		{"common/lifecycle.go.tmpl", "gateway/lifecycle/lifecycle.go"},
-		{"common/breaker.go.tmpl", "gateway/breaker/breaker.go"},
 	}
 
 	// Schema and seed data live in migrations, never in code.

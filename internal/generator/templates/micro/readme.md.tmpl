@@ -18,7 +18,6 @@ user_svc/
 │   ├── proto/user/v1/user.proto
 │   └── user/v1/          generated, commit it so consumers need no protoc
 ├── config/ core/ domain/ handler/ repository/ db/ server/
-├── lifecycle/ breaker/   start/stop management and circuit breaker
 └── db/migrations/        schema and seed data
 ```
 
@@ -93,7 +92,7 @@ use the primary. Login, token lookups and role assignment always use the primary
 
 ## Reliability
 
-Every service runs under `lifecycle`: resources open first, servers start, and on SIGTERM/SIGINT readiness flips
+Every service runs under `gitlab.com/pawbytes/go-paw-kit/lifecycle`: resources open first, servers start, and on SIGTERM/SIGINT readiness flips
 to "not ready" (HTTP `/readyz`, gRPC health `NOT_SERVING`), `SHUTDOWN_DRAIN` passes, in-flight requests finish
 (bounded by `SHUTDOWN_TIMEOUT`), then connections close in reverse order. Panics are recovered (HTTP middleware,
 gRPC interceptor). The gateway wraps each backend connection in a circuit breaker; `user_svc` wraps OAuth provider

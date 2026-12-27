@@ -11,3 +11,9 @@ replace (
 	{{.ModulePath}}/hello_svc/api => ../hello_svc/api
 	{{.ModulePath}}/user_svc/api => ../user_svc/api
 )
+
+require gitlab.com/pawbytes/go-paw-kit {{.KitVersion}}
+{{- if .KitReplace}}
+
+replace gitlab.com/pawbytes/go-paw-kit => {{printf "%q" .KitReplace}}
+{{- end}}

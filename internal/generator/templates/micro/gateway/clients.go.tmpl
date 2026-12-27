@@ -16,7 +16,7 @@ import (
 	hellov1 "{{.ModulePath}}/hello_svc/api/hello/v1"
 	userv1 "{{.ModulePath}}/user_svc/api/user/v1"
 
-	"{{.ModulePath}}/gateway/breaker"
+	"gitlab.com/pawbytes/go-paw-kit/breaker"
 )
 
 // Clients holds one gRPC client per backend service. Each connection has its own circuit
