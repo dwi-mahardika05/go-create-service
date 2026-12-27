@@ -11,7 +11,7 @@ func TestNamesWithHyphen(t *testing.T) {
 			t.Errorf("ValidName(%q) = %v", name, !want)
 		}
 	}
-	if err := ValidRepo("gitlab.com/pawbytes/file-service"); err != nil {
+	if err := ValidRepo("github.com/dwi-mahardika05/file-service"); err != nil {
 		t.Error(err)
 	}
 }

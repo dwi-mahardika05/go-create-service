@@ -3,7 +3,7 @@ package generator
 import (
 	"fmt"
 
-	"gitlab.com/dwi.mahardika/go-create-service/internal/config"
+	"github.com/dwi-mahardika05/go-create-service/internal/config"
 )
 
 // Layout maps each architectural role to a directory for a given template.

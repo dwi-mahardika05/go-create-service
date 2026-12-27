@@ -12,7 +12,7 @@ import (
 	"strings"
 	"text/template"
 
-	"gitlab.com/dwi.mahardika/go-create-service/internal/config"
+	"github.com/dwi-mahardika05/go-create-service/internal/config"
 )
 
 // metaFile records how a single-service project was generated, so `go-create-service -m`

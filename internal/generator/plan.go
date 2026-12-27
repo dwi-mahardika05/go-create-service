@@ -1,7 +1,7 @@
 package generator
 
 import (
-	"gitlab.com/dwi.mahardika/go-create-service/internal/config"
+	"github.com/dwi-mahardika05/go-create-service/internal/config"
 )
 
 func singlePlan(d Data) []entry {

@@ -45,7 +45,7 @@ go build -trimpath -o "bin/go-create-service$(go env GOEXE)" .
 
 ## go-paw-kit
 
-Project hasil generate memakai `gitlab.com/pawbytes/go-paw-kit` v0.1.0 untuk `lifecycle` dan `breaker`
+Project hasil generate memakai `github.com/dwi-mahardika05/go-paw-kit` v0.3.0 untuk `lifecycle` dan `breaker`
 (tidak di-copy lagi ke tiap project). Push dan tag kit itu dulu. Sebelum dipublish, atau saat
 mengembangkan kit, arahkan ke folder lokal:
 

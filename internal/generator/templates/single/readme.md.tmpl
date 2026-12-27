@@ -69,9 +69,9 @@ Implement `InitializeRoute` (HTTP) or `Register` (gRPC), then pass it to `Regist
 
 ## Reliability
 
-`gitlab.com/pawbytes/go-paw-kit/lifecycle` starts resources and servers in order and shuts them down gracefully on SIGTERM/SIGINT
+`github.com/dwi-mahardika05/go-paw-kit/lifecycle` starts resources and servers in order and shuts them down gracefully on SIGTERM/SIGINT
 (not ready -> `SHUTDOWN_DRAIN` -> stop servers within `SHUTDOWN_TIMEOUT` -> close resources in reverse order).
-Panics are recovered in every transport. `gitlab.com/pawbytes/go-paw-kit/breaker` is a circuit breaker{{if .Redis}}; the Redis client uses it{{end}}.
+Panics are recovered in every transport. `github.com/dwi-mahardika05/go-paw-kit/breaker` is a circuit breaker{{if .Redis}}; the Redis client uses it{{end}}.
 {{- if .DB}}
 
 Database access goes through `NewReaderWriter` (`DATABASE_READ_URL` points reads at a replica). Schema and

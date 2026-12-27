@@ -10,9 +10,9 @@ import (
 	"github.com/AlecAivazis/survey/v2/terminal"
 	"github.com/manifoldco/promptui"
 
-	"gitlab.com/dwi.mahardika/go-create-service/internal/config"
-	"gitlab.com/dwi.mahardika/go-create-service/internal/generator"
-	"gitlab.com/dwi.mahardika/go-create-service/internal/prompt"
+	"github.com/dwi-mahardika05/go-create-service/internal/config"
+	"github.com/dwi-mahardika05/go-create-service/internal/generator"
+	"github.com/dwi-mahardika05/go-create-service/internal/prompt"
 )
 
 func main() {

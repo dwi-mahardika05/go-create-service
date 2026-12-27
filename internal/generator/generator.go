@@ -15,7 +15,7 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
-	"gitlab.com/dwi.mahardika/go-create-service/internal/config"
+	"github.com/dwi-mahardika05/go-create-service/internal/config"
 )
 
 //go:embed all:templates
@@ -72,8 +72,8 @@ type UserPaths struct {
 
 // The shared kit that generated projects import.
 const (
-	KitModule  = "gitlab.com/pawbytes/go-paw-kit"
-	KitVersion = "v0.1.0"
+	KitModule  = "github.com/dwi-mahardika05/go-paw-kit"
+	KitVersion = "v0.3.0"
 )
 
 // DefaultAdminPassword is the password of the seeded admin account. It must be changed at first login.

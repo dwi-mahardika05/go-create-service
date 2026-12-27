@@ -1,4 +1,4 @@
-module gitlab.com/dwi.mahardika/go-create-service
+module github.com/dwi-mahardika05/go-create-service
 
 go 1.26.11
 

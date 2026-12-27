@@ -6,8 +6,8 @@ require {{.ModulePath}}/user_svc/api v0.0.0
 
 replace {{.ModulePath}}/user_svc/api => ./api
 
-require gitlab.com/pawbytes/go-paw-kit {{.KitVersion}}
+require github.com/dwi-mahardika05/go-paw-kit {{.KitVersion}}
 {{- if .KitReplace}}
 
-replace gitlab.com/pawbytes/go-paw-kit => {{printf "%q" .KitReplace}}
+replace github.com/dwi-mahardika05/go-paw-kit => {{printf "%q" .KitReplace}}
 {{- end}}

@@ -17,7 +17,7 @@ import (
 	"github.com/manifoldco/promptui"
 	"golang.org/x/term"
 
-	"gitlab.com/dwi.mahardika/go-create-service/internal/config"
+	"github.com/dwi-mahardika05/go-create-service/internal/config"
 )
 
 type choice struct{ Value, Desc string }

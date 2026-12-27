@@ -2,8 +2,8 @@ module {{.ModulePath}}
 
 go {{.GoVersion}}
 
-require gitlab.com/pawbytes/go-paw-kit {{.KitVersion}}
+require github.com/dwi-mahardika05/go-paw-kit {{.KitVersion}}
 {{- if .KitReplace}}
 
-replace gitlab.com/pawbytes/go-paw-kit => {{printf "%q" .KitReplace}}
+replace github.com/dwi-mahardika05/go-paw-kit => {{printf "%q" .KitReplace}}
 {{- end}}
