@@ -10,8 +10,7 @@ Every prompt can be skipped with a flag.
 ## Install
 
 ```bash
-go install github.com/yourname/go-create-service@latest   # replace with your real module path
-# or, from a clone:
+go install github.com/dwi.mahardika/go-create-service@latest
 go mod tidy
 go build -o go-create-service .
 ```
